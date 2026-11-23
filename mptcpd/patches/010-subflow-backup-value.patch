@@ -1,0 +1,86 @@
+From: Ycarus (Yannick Chabanois) <ycarus@zugaina.org>
+Subject: [PATCH] path_manager: report and request the subflow backup flag
+
+The MPTCP_ATTR_BACKUP attribute is kept as a pointer to its u8 payload.
+The new_subflow, subflow_closed and subflow_priority plugin callbacks
+take a bool and were given that pointer, never NULL there: every
+subflow was reported as a backup one.
+
+mptcpd_pm_add_subflow() dropped its backup argument, the kernel did not
+parse the local flags of a subflow it was asked to create. It does now:
+send it, a plugin no longer has to wait for the join to complete to
+send an MP_PRIO.
+---
+--- a/src/path_manager.c
++++ b/src/path_manager.c
+@@ -489,7 +489,7 @@
+         mptcpd_plugin_new_subflow(*attrs->token,
+                                   (struct sockaddr *) &laddr,
+                                   (struct sockaddr *) &raddr,
+-                                  attrs->backup,
++                                  *attrs->backup,
+                                   pm);
+ }
+ 
+@@ -517,7 +517,7 @@
+         mptcpd_plugin_subflow_closed(*attrs->token,
+                                      (struct sockaddr *) &laddr,
+                                      (struct sockaddr *) &raddr,
+-                                     attrs->backup,
++                                     *attrs->backup,
+                                      attrs->error ? *attrs->error : 0,
+                                      pm);
+ }
+@@ -546,7 +546,7 @@
+         mptcpd_plugin_subflow_priority(*attrs->token,
+                                        (struct sockaddr *) &laddr,
+                                        (struct sockaddr *) &raddr,
+-                                       attrs->backup,
++                                       *attrs->backup,
+                                        pm);
+ }
+ 
+--- a/src/netlink_pm_upstream.c
++++ b/src/netlink_pm_upstream.c
+@@ -342,16 +342,6 @@
+                                 struct sockaddr const *remote_addr,
+                                 bool backup)
+ {
+-        (void) backup;
+-
+-        /**
+-         * @todo Flags, like @c MPTCP_PM_ADDR_FLAG_BACKUP are not
+-         *       parsed in the kernel when the user space creates a
+-         *       subflow.  Should we call @c upstream_set_backup() if
+-         *       @a backup is @c true or just drop the @a backup
+-         *       parameter altogether?
+-         */
+-
+         /*
+           Payload:
+               Token
+@@ -371,9 +361,14 @@
+          * @todo The local port isn't used.  Should we explicitly set it
+          *       to zero, or at least issue a diagnostic if it isn't zero?
+          */
++        /*
++          The kernel takes the local flags here now, the backup one
++          included (6.18 does): the join starts with that priority.
++        */
+         struct addr_info local = {
+-                .addr = local_addr,
+-                .id   = local_id
++                .addr  = local_addr,
++                .id    = local_id,
++                .flags = backup ? MPTCP_PM_ADDR_FLAG_BACKUP : 0
+         };
+ 
+         struct addr_info remote = {
+@@ -389,6 +384,7 @@
+                 + MPTCPD_NLA_ALIGN(uint16_t)          // local family
+                 + MPTCPD_NLA_ALIGN_ADDR(local_addr)
+                 + MPTCPD_NLA_ALIGN_OPT(local_port)
++                + MPTCPD_NLA_ALIGN_OPT(local.flags)
+                 + MPTCPD_NLA_ALIGN(remote_id)
+                 + MPTCPD_NLA_ALIGN(uint16_t)          // remote family
+                 + MPTCPD_NLA_ALIGN_ADDR(remote_addr)

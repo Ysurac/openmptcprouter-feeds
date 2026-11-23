@@ -36,6 +36,19 @@ validate_section() {
 	'mptcpd_notify_flags:list(string)'
 }
 
+# Apart: an invalid omr_pm value comes back empty, the plugin then uses its
+# default, instead of failing the whole section and leaving no subflow
+validate_omr_pm_section() {
+    uci_validate_section network globals "${1}" \
+	'mptcpd_congestion_backup:range(0,100)' \
+	'mptcpd_congestion_drop:range(0,100)'   \
+	'mptcpd_congestion_hysteresis:range(0,100)' \
+	'mptcpd_congestion_hold:range(0,86400)' \
+	'mptcpd_congestion_interval:range(1,3600)' \
+	'mptcpd_join_kb:range(0,4194304)'       \
+	'mptcpd_join_delay:range(0,86400)'
+}
+
 # LuCI offers the file names of /usr/lib/mptcpd, mptcpd takes plugin
 # names: "addr_adv.so" matched no plugin and loaded nothing. Each name
 # once: mptcpd loads and initializes a plugin as often as it is listed
@@ -53,6 +66,8 @@ _plugin_names() {
 
 start_service() {
 	local mptcpd_enable mptcp_pm_type mptcpd_path_manager mptcpd_plugins mptcpd_addr_flags mptcpd_notify_flags
+	local mptcpd_congestion_backup mptcpd_congestion_drop mptcpd_congestion_hysteresis mptcpd_congestion_hold mptcpd_congestion_interval
+	local mptcpd_join_kb mptcpd_join_delay
 	validate_section "globals" || {
 		_err "validation failed"
 		return 1
@@ -62,6 +77,7 @@ start_service() {
 	[ "${mptcpd_enable}" = "enable" ] || return 1
 
 	version_over_5_4 || return 1
+	validate_omr_pm_section "globals" || _err "invalid omr_pm settings, their defaults are used"
 
 	procd_open_instance
 
@@ -76,6 +92,16 @@ start_service() {
 	[ "${mptcpd_path_manager}${mptcpd_plugins}" ] && procd_append_param command --load-plugins="$(_plugin_names ${mptcpd_path_manager} ${mptcpd_plugins})"
 	[ "${mptcpd_addr_flags}" ] && procd_append_param command --addr-flags=${mptcpd_addr_flags// /,}
 	[ "${mptcpd_notify_flags}" ] && procd_append_param command --notify-flags=${mptcpd_notify_flags// /,}
+
+	# omr_pm settings, the plugin falls back to its defaults
+	procd_set_param env \
+		${mptcpd_congestion_backup:+OMR_MPTCPD_BACKUP="$mptcpd_congestion_backup"} \
+		${mptcpd_congestion_drop:+OMR_MPTCPD_DROP="$mptcpd_congestion_drop"} \
+		${mptcpd_congestion_hysteresis:+OMR_MPTCPD_HYSTERESIS="$mptcpd_congestion_hysteresis"} \
+		${mptcpd_congestion_hold:+OMR_MPTCPD_HOLD="$mptcpd_congestion_hold"} \
+		${mptcpd_congestion_interval:+OMR_MPTCPD_INTERVAL="$mptcpd_congestion_interval"} \
+		${mptcpd_join_kb:+OMR_MPTCPD_JOIN_KB="$mptcpd_join_kb"} \
+		${mptcpd_join_delay:+OMR_MPTCPD_JOIN_DELAY="$mptcpd_join_delay"}
 
 	procd_set_param respawn 0 30 5
 
