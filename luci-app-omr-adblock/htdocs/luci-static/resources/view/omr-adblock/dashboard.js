@@ -14,6 +14,7 @@
 var callStats = rpc.declare({
 	object: 'omr-adblock',
 	method: 'stats',
+	params: [ 'client' ],
 	expect: { }
 });
 
@@ -140,7 +141,32 @@ function ranking(title, rows, color, total, action, actionTitle, extra) {
 	]);
 }
 
-var container, hints;
+var container, hints, clientSelect, client = '';
+
+function clientName(ip) {
+	var name = (ip == '127.0.0.1' || ip == '::1') ? _('This router')
+		: (hints ? hints.getHostnameByIPAddr(ip) : null);
+	return name ? '%s (%s)'.format(name, ip) : ip;
+}
+
+function selectClient(ip) {
+	client = ip;
+	return refresh();
+}
+
+/* the picker is outside the polled content: a rebuild would close it */
+function updateClients(list) {
+	var ips = list.map(function(c) { return c.name; });
+
+	if (document.activeElement === clientSelect)
+		return;
+	if (client && ips.indexOf(client) < 0)
+		ips.unshift(client);
+	dom.content(clientSelect, [ E('option', { 'value': '' }, _('All clients')) ].concat(ips.map(function(ip) {
+		return E('option', { 'value': ip }, clientName(ip));
+	})));
+	clientSelect.value = client;
+}
 
 function renderAll(stats, status) {
 	var run = (status && status.run) || {};
@@ -151,18 +177,26 @@ function renderAll(stats, status) {
 			E('a', { 'class': 'btn cbi-button-action', 'href': L.url('admin/services/omr-adblock/settings') }, _('Settings'))
 		]);
 
-	var clients = (stats.top_clients || []).map(function(c) {
-		var name = (c.name == '127.0.0.1' || c.name == '::1') ? _('This router')
-			: (hints ? hints.getHostnameByIPAddr(c.name) : null);
-		return { name: c.name, label: name ? '%s (%s)'.format(name, c.name) : c.name, count: c.count, blocked: c.blocked };
+	updateClients(stats.top_clients || []);
+
+	/* the client name selects that client */
+	var clients = (stats.top_clients || []).slice(0, 10).map(function(c) {
+		return {
+			name: c.name, count: c.count, blocked: c.blocked,
+			label: E('a', { 'href': '#', 'style': c.name == stats.client ? 'font-weight:bold' : '', 'click': function(ev) {
+				ev.preventDefault();
+				selectClient(c.name);
+			} }, clientName(c.name))
+		};
 	});
 
 	return E('div', {}, [
 		E('div', { 'class': 'omr-ab-cards' }, [
-			card(_('DNS queries'), fmt(stats.queries), _('last %d h').format(stats.hours)),
+			card(_('DNS queries'), fmt(stats.queries), stats.client ? clientName(stats.client) : _('last %d h').format(stats.hours)),
 			card(_('Blocked'), fmt(stats.blocked), pct(stats.blocked, stats.queries), COLOR_BLOCKED),
 			card(_('Domains in the blocklist'), fmt(run.entries), stateLabels[run.status] || run.status || '-'),
-			card(_('Clients'), fmt(stats.clients), _('%s different domains').format(fmt(stats.domains)))
+			stats.client ? card(_('Domains'), fmt(stats.domains), _('queried by this client'))
+				: card(_('Clients'), fmt(stats.clients), _('%s different domains').format(fmt(stats.domains)))
 		]),
 		E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, _('Queries per hour')),
@@ -187,7 +221,7 @@ function renderAll(stats, status) {
 }
 
 function refresh() {
-	return Promise.all([ callStats(), callStatus() ]).then(function(data) {
+	return Promise.all([ callStats(client), callStatus() ]).then(function(data) {
 		dom.content(container, renderAll(data[0], data[1]));
 	});
 }
@@ -195,7 +229,7 @@ function refresh() {
 return view.extend({
 	load: function() {
 		return Promise.all([
-			callStats(),
+			callStats(client),
 			callStatus(),
 			L.resolveDefault(network.getHostHints(), null)
 		]);
@@ -203,11 +237,15 @@ return view.extend({
 
 	render: function(data) {
 		hints = data[2];
+		clientSelect = E('select', { 'class': 'cbi-input-select', 'change': function(ev) {
+			selectClient(ev.target.value);
+		} });
 		container = E('div', {}, renderAll(data[0], data[1]));
 		poll.add(refresh, 10);
 		return E([], [
 			E('style', {}, css),
 			E('h2', {}, _('Ad blocking')),
+			E('div', { 'style': 'margin-bottom:1em' }, [ E('label', {}, _('Client')), ' ', clientSelect ]),
 			container
 		]);
 	},

@@ -25,7 +25,7 @@
 #   normalize <block|allow>               normalize the domains on stdin
 #   pack <out.gz> <normalized.gz>...      merge normalized parts into dnsmasq lines
 #   killcache                             remove the cached blocklists
-#   stats | stats_collect | stats_reset   query statistics (JSON) for LuCI
+#   stats [client] | stats_collect | stats_reset   query statistics (JSON) for LuCI
 #   status | version
 
 . /lib/functions.sh
@@ -1046,7 +1046,7 @@ _stats_setup() {
 # lines it writes go on at its new end), then one awk pass adds the queries
 # up in the file of the current hour: "<count>\t<kind>\t<key>", kinds
 # q (queried domain), b (blocked domain), c (client), k (blocked for a
-# client) and t (totals). A query is blocked when dnsmasq answers it from
+# client), p and x ("<client> <domain>" queried and blocked) and t (totals). A query is blocked when dnsmasq answers it from
 # its configuration with NXDOMAIN, NODATA or a null address, but not the
 # local and special-use domains of OpenWrt (lan, local, arpa...). Every
 # other line (DHCP, start-up) goes back to the system log.
@@ -1095,6 +1095,7 @@ cmd_stats_collect() {
 					qc[id] = cl
 					c["q\t" w[4]]++
 					c["c\t" cl]++
+					c["p\t" cl " " w[4]]++
 					c["t\tqueries"]++
 				} else if (w[3] == "config" && (id in q)) {
 					# also after "forwarded": a CNAME answer can lead to a
@@ -1103,6 +1104,7 @@ cmd_stats_collect() {
 					    msg ~ / is (NXDOMAIN|NODATA|NODATA-IPv[46]|0\.0\.0\.0|::)$/) {
 						c["b\t" q[id]]++
 						c["k\t" qc[id]]++
+						c["x\t" qc[id] " " q[id]]++
 						c["t\tblocked"]++
 					}
 					delete q[id]
@@ -1120,9 +1122,11 @@ cmd_stats_collect() {
 		}' "$STATS_DIR/.chunk"
 	rm -f "$STATS_DIR/.chunk"
 	[ -f "$STATS_DIR/$hour.tmp" ] || return 0
-	# a busy hour keeps its 2000 first domains and clients of each kind
-	if [ "$(wc -l < "$STATS_DIR/$hour.tmp")" -gt 8000 ]; then
-		sort -rn "$STATS_DIR/$hour.tmp" | awk -F "$TAB" '$2 == "t" || n[$2]++ < 2000' > "$STATS_DIR/$hour.trim"
+	# a busy hour keeps its 2000 first domains and clients of each kind, and
+	# 50 domains of each client
+	if [ "$(wc -l < "$STATS_DIR/$hour.tmp")" -gt 12000 ]; then
+		sort -rn "$STATS_DIR/$hour.tmp" | awk -F "$TAB" '
+			$2 == "t" || (($2 == "p" || $2 == "x") ? m[$2, substr($3, 1, index($3, " ") - 1)]++ < 50 && n[$2]++ < 2000 : n[$2]++ < 2000)' > "$STATS_DIR/$hour.trim"
 		mv -f "$STATS_DIR/$hour.trim" "$STATS_DIR/$hour.tmp"
 	fi
 	mv -f "$STATS_DIR/$hour.tmp" "$STATS_DIR/$hour"
@@ -1137,9 +1141,13 @@ cmd_stats_collect() {
 	return 0
 }
 
-# stats: the statistics of the last stats_hours hours as JSON, for LuCI
+# stats [client]: the statistics of the last stats_hours hours as JSON, for
+# LuCI; with a client, its queries and domains (top_clients stays global)
 cmd_stats() {
-	local hour from files="" h
+	local hour from files="" h client="$1"
+	case "$client" in
+		*[!0-9A-Fa-f:.]*) echo '{ "enabled": false, "error": "invalid client" }'; return 1 ;;
+	esac
 	_load_config
 	if [ "$stats" != 1 ]; then
 		echo '{ "enabled": false }'
@@ -1153,14 +1161,16 @@ cmd_stats() {
 		[ -f "$STATS_DIR/$h" ] && files="$files $STATS_DIR/$h"
 		h=$((h + 1))
 	done
-	awk -F "$TAB" -v FROM="$from" -v TO="$hour" -v N=10 '
-		function ins(t, key, val,   i, j) {
+	awk -F "$TAB" -v FROM="$from" -v TO="$hour" -v N=10 -v CL="$client" '
+		# 50 clients: LuCI picks one of them
+		function ins(t, key, val,   i, j, lim) {
+			lim = t == "c" ? 50 : N
 			for (i = 1; i <= nt[t]; i++)
 				if (val > tv[t, i])
 					break
-			if (i > N)
+			if (i > lim)
 				return
-			if (nt[t] < N)
+			if (nt[t] < lim)
 				nt[t]++
 			for (j = nt[t]; j > i; j--) {
 				tk[t, j] = tk[t, j - 1]
@@ -1187,6 +1197,8 @@ cmd_stats() {
 			sub(/.*\//, "", h)
 		}
 		$2 == "t" {
+			if (CL != "")
+				next
 			tot[$3] += $1
 			if ($3 == "queries")
 				hq[h] += $1
@@ -1194,6 +1206,22 @@ cmd_stats() {
 				hb[h] += $1
 			next
 		}
+		CL != "" && ($2 == "c" || $2 == "k") && $3 == CL {
+			if ($2 == "c") {
+				tot["queries"] += $1
+				hq[h] += $1
+			} else {
+				tot["blocked"] += $1
+				hb[h] += $1
+			}
+		}
+		$2 == "p" || $2 == "x" {
+			i = index($3, " ")
+			if (CL != "" && substr($3, 1, i - 1) == CL)
+				v[$2 == "p" ? "q" : "b", substr($3, i + 1)] += $1
+			next
+		}
+		CL != "" && ($2 == "q" || $2 == "b") { next }
 		{ v[$2, $3] += $1 }
 		END {
 			for (k in v) {
@@ -1202,8 +1230,8 @@ cmd_stats() {
 					ins(p[1], p[2], v[k])
 				n[p[1]]++
 			}
-			printf "{ \"enabled\": true, \"hours\": %d, \"queries\": %d, \"blocked\": %d, \"clients\": %d, \"domains\": %d, ",
-				TO - FROM + 1, tot["queries"], tot["blocked"], n["c"], n["q"]
+			printf "{ \"enabled\": true, \"client\": %s, \"hours\": %d, \"queries\": %d, \"blocked\": %d, \"clients\": %d, \"domains\": %d, ",
+				str(CL), TO - FROM + 1, tot["queries"], tot["blocked"], n["c"], n["q"]
 			printf "\"series\": [ "
 			for (i = FROM; i <= TO; i++)
 				printf "%s{ \"time\": %d, \"queries\": %d, \"blocked\": %d }", (i > FROM ? ", " : ""), i * 3600, hq[i], hb[i]
@@ -1460,7 +1488,7 @@ case "$cmd" in
 	resume) cmd_resume ;;
 	allow) cmd_allow "$@" ;;
 	block) cmd_block "$@" ;;
-	stats) cmd_stats ;;
+	stats) cmd_stats "$@" ;;
 	stats_collect) cmd_stats_collect ;;
 	stats_reset) cmd_stats_reset ;;
 	check) cmd_check "$@" ;;
