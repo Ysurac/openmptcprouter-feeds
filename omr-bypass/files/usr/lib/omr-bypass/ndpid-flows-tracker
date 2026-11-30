@@ -88,15 +88,20 @@ while true; do
 		_since_sweep=$((_since_sweep + 1))
 		[ "$_since_sweep" -ge "$SWEEP_EVERY" ] && _sweep
 
-		# one line per field, so both must be there
-		out=$(printf '%s' "$json" | jsonfilter -q -e '@.flow_event_name' -e '@.flow_id' 2>/dev/null)
-		case "$out" in *"$NL"*) ;; *) continue ;; esac
+		# one line per field, so all three must be there
+		out=$(printf '%s' "$json" | jsonfilter -q -e '@.flow_event_name' -e '@.flow_id' -e '@.source' 2>/dev/null)
 		event="${out%%"$NL"*}"
-		fid="${out#*"$NL"}"
-		# The flow id names a file root writes: "../../etc/hotplug.d/iface/x"
-		# was a root-owned file with nDPId's content anywhere
+		out="${out#*"$NL"}"
+		case "$out" in *"$NL"*) ;; *) continue ;; esac
+		fid="${out%%"$NL"*}"
+		src="${out#*"$NL"}"
+		# The flow id and source name a file root writes:
+		# "../../etc/hotplug.d/iface/x" was a root-owned file with nDPId's
+		# content anywhere
 		case "$fid" in ""|*[!0-9]*) continue ;; esac
-		f="${FLOWS_DIR}/${fid}.json"
+		case "$src" in ""|*[!A-Za-z0-9._-]*) continue ;; esac
+		# Each nDPId (one per interface) numbers its flows from 1
+		f="${FLOWS_DIR}/${src}_${fid}.json"
 
 		case "$event" in
 			end|idle|not-detected)
