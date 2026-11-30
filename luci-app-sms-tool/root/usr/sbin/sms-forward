@@ -1,0 +1,180 @@
+#!/bin/sh
+#
+# Forward the SMS received by the modem by email (msmtp, System > Mail), to
+# a webhook (JSON POST) and/or to another phone number.
+#
+# $SEEN keeps "<target>:<hash of sender, date and text>" for each message a
+# target got, on flash so a reboot doesn't send the inbox again. A target's
+# first run only records what is already there ("#primed <target>"), so
+# enabling a target doesn't send it the whole inbox. A failed target is
+# retried alone, the others don't get the message twice. A long SMS waits
+# until all its parts are in.
+
+. /usr/share/libubox/jshn.sh
+
+SEEN=/etc/sms_tool.forwarded
+
+# one expression per character: musl's sed matches a bracket byte by byte
+# shellcheck disable=SC1111
+ASCII="s/à/a/g;s/â/a/g;s/ä/a/g;s/á/a/g;s/ã/a/g;s/À/A/g;s/Â/A/g;s/Ä/A/g;s/Á/A/g;s/Ã/A/g;s/é/e/g;s/è/e/g;s/ê/e/g;s/ë/e/g;s/É/E/g;s/È/E/g;s/Ê/E/g;s/Ë/E/g;s/î/i/g;s/ï/i/g;s/í/i/g;s/ì/i/g;s/Î/I/g;s/Ï/I/g;s/Í/I/g;s/Ì/I/g;s/ô/o/g;s/ö/o/g;s/ó/o/g;s/ò/o/g;s/õ/o/g;s/Ô/O/g;s/Ö/O/g;s/Ó/O/g;s/Ò/O/g;s/Õ/O/g;s/ù/u/g;s/û/u/g;s/ü/u/g;s/ú/u/g;s/Ù/U/g;s/Û/U/g;s/Ü/U/g;s/Ú/U/g;s/ç/c/g;s/Ç/C/g;s/ñ/n/g;s/Ñ/N/g;s/œ/oe/g;s/Œ/OE/g;s/æ/ae/g;s/Æ/AE/g;s/ß/ss/g;s/’/'/g;s/‘/'/g;s/“/\"/g;s/”/\"/g;s/«/\"/g;s/»/\"/g;s/…/.../g;s/€/EUR/g;s/–/-/g;s/—/-/g"
+
+_get() {
+	uci -q get "sms_tool.general.$1"
+}
+
+_send_email() {
+	printf 'Subject: %s\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n\nFrom: %s\nDate: %s\n\n%s\n' \
+		"$host: SMS from $1" "$1" "$2" "$3" | sendmail "$to"
+}
+
+_send_webhook() {
+	json_init
+	json_add_string router "$host"
+	json_add_string sender "$1"
+	json_add_string timestamp "$2"
+	json_add_string text "$3"
+	json_dump | curl -fsS -m 20 -H 'Content-Type: application/json' --data-binary @- "$webhook" >/dev/null
+}
+
+# sms_tool sends GSM 7-bit only, 160 characters at most: accents are
+# replaced and a long text goes as up to 3 SMS
+_send_sms() {
+	local text chunk n=0
+	text="$(printf 'SMS %s: %s' "$1" "$3" | tr '\r\n\t' '   ' | sed "$ASCII" | tr -cd ' -~')"
+	while [ -n "$text" ] && [ "$n" -lt 3 ]; do
+		chunk="$(printf '%s' "$text" | cut -c1-150)"
+		text="$(printf '%s' "$text" | cut -c151-)"
+		sms_tool -d "$port" send "$number" "$chunk" >/dev/null 2>&1 || return 1
+		n=$((n + 1))
+	done
+}
+
+# $1: target, $2: first key of the message
+_pending() {
+	! grep -qx "$1:$2" "$SEEN"
+}
+
+# Send a message to every target still missing it. $1 sender, $2 date,
+# $3 text, $4 keys (one per part), $5 SIM indexes
+_forward() {
+	local t k all=1
+	for t in $targets; do
+		_pending "$t" "${4%%
+*}" || continue
+		case " $primed " in
+			*" $t "*) ;;
+			*)
+				if [ -z "$3" ]; then
+					:
+				# never send the SMS of the forwarding number back to it
+				elif [ "$t" = "sms" ] && [ "$(echo "$1" | tr -cd '0-9' | tail -c 9)" = "$(echo "$number" | tr -cd '0-9' | tail -c 9)" ]; then
+					:
+				elif "_send_$t" "$1" "$2" "$3"; then
+					logger -t sms-forward "SMS from $1 forwarded by $t"
+				else
+					logger -t sms-forward "forwarding the SMS from $1 by $t failed, retrying later"
+					all=0
+					continue
+				fi
+				;;
+		esac
+		for k in $4; do
+			echo "$t:$k" >> "$SEEN"
+		done
+	done
+	[ "$all" = "1" ] && [ -z "$primed" ] && [ "$(_get forward_delete)" = "1" ] || return 0
+	for k in $5; do
+		sms_tool -d "$port" delete "$k" >/dev/null 2>&1
+	done
+}
+
+forward_once() {
+	local port storage to webhook number targets primed json i idx sender ts content ref part total key host work g n t
+	port="$(_get port)"
+	storage="$(_get storage)"
+	[ -n "$port" ] && [ -c "$port" ] || return 0
+	targets=""
+	if [ "$(_get forward_mail)" = "1" ]; then
+		to="$(_get forward_to)"
+		[ -n "$to" ] || to="$(uci -q get mail.default.to)"
+		to="$(printf '%s' "$to" | tr -d '\r\n')"
+		# sendmail takes it as an argument: no option, no list
+		case "$to" in
+			""|-*|*[[:space:]]*) logger -t sms-forward "no valid email address (forward_to or mail.default.to)" ;;
+			*) targets="email" ;;
+		esac
+	fi
+	webhook="$(_get forward_webhook | tr -d '\r\n')"
+	case "$webhook" in
+		"") ;;
+		http://*|https://*) targets="$targets webhook" ;;
+		*) logger -t sms-forward "the webhook must be an http:// or https:// URL" ;;
+	esac
+	number="$(_get forward_number | tr -cd '+0-9')"
+	[ -n "$number" ] && targets="$targets sms"
+	[ -n "$targets" ] || return 0
+	json="$(sms_tool -j -d "$port" -s "${storage:-SM}" recv 2>/dev/null)" || return 0
+	touch "$SEEN"
+	primed=""
+	for t in $targets; do
+		grep -qx "#primed $t" "$SEEN" || primed="$primed $t"
+	done
+	host="$(uci -q get system.@system[0].hostname | tr -cd 'A-Za-z0-9._-')"
+	work="$(mktemp -d /tmp/sms-forward.XXXXXX)" || return 0
+	i=0
+	while idx="$(jsonfilter -s "$json" -e "@.msg[$i].index")"; do
+		sender="$(jsonfilter -s "$json" -e "@.msg[$i].sender" | tr -d '\r\n')"
+		ts="$(jsonfilter -s "$json" -e "@.msg[$i].timestamp" | tr -d '\r\n')"
+		content="$(jsonfilter -s "$json" -e "@.msg[$i].content")"
+		ref="$(jsonfilter -s "$json" -e "@.msg[$i].reference")"
+		part="$(jsonfilter -s "$json" -e "@.msg[$i].part" | tr -cd '0-9')"
+		total="$(jsonfilter -s "$json" -e "@.msg[$i].total" | tr -cd '0-9')"
+		# an undecodable PDU: nothing to forward
+		[ -n "$(jsonfilter -s "$json" -e "@.msg[$i].error")" ] && content=""
+		i=$((i + 1))
+		key="$(printf '%s|%s|%s' "$sender" "$ts" "$content" | md5sum | cut -d' ' -f1)"
+		n=0
+		for t in $targets; do
+			_pending "$t" "$key" && n=1
+		done
+		[ "$n" = "1" ] || continue
+		if [ "${total:-1}" -gt 1 ] && [ -n "$part" ] && [ -n "$content" ]; then
+			# the parts of a long SMS are sent as one message once all are there
+			g="$work/$(printf '%s|%s|%s' "$sender" "$ref" "$total" | md5sum | cut -d' ' -f1)"
+			mkdir -p "$g"
+			[ -f "$g/meta" ] || printf '%s\n%s\n%s\n' "$total" "$sender" "$ts" > "$g/meta"
+			printf '%s' "$content" > "$g/p$part"
+			echo "$key" >> "$g/keys"
+			echo "$idx" >> "$g/idx"
+			continue
+		fi
+		_forward "$sender" "$ts" "$content" "$key" "$idx"
+	done
+	for g in "$work"/*; do
+		[ -f "$g/meta" ] || continue
+		total="$(sed -n 1p "$g/meta")"
+		sender="$(sed -n 2p "$g/meta")"
+		ts="$(sed -n 3p "$g/meta")"
+		set -- "$g"/p*
+		[ "$#" = "$total" ] || continue
+		content=""
+		for n in $(seq 1 "$total"); do
+			content="$content$(cat "$g/p$n" 2>/dev/null)"
+		done
+		_forward "$sender" "$ts" "$content" "$(cat "$g/keys")" "$(cat "$g/idx")"
+	done
+	rm -rf "$work"
+	for t in $primed; do
+		echo "#primed $t" >> "$SEEN"
+	done
+	if [ "$(wc -l < "$SEEN")" -gt 1600 ]; then
+		{ grep '^#' "$SEEN"; grep -v '^#' "$SEEN" | tail -n 1200; } > "${SEEN}.tmp" && mv "${SEEN}.tmp" "$SEEN"
+	fi
+}
+
+while :; do
+	forward_once
+	interval="$(_get interval | tr -cd '0-9')"
+	[ "${interval:-0}" -ge 10 ] || interval=60
+	sleep "$interval"
+done
