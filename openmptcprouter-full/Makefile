@@ -137,6 +137,17 @@ MY_DEPENDS := \
 #OMR_SUPPORTED_LANGS := ar bg ca cs de en fi fr de el he hi hu it ja ko mr ms no oc pl pt-br pt ro ru es sk sv tr uk vi zh-cn zh-tw
 OMR_SUPPORTED_LANGS := ar bg ca cs de fi fr el he hi hu it ja ko mr ms no pl pt-br pt ro ru es sk sv tr uk vi zh-cn zh-tw oc
 
+# luci-app-sms-tool for the devices with a cellular modem. A multi-profile
+# build (rutx, rutm, mediatek-filogic) makes this package once for all its
+# images: they all get it when one of its devices has a modem.
+SMS_TOOL_DEVICES := \
+    $(foreach d,09 09-stm32 11 11-stm32 12 12-stm32 14 14-stm32 50 50-v4,ipq40xx_generic_DEVICE_teltonika_rutx$(d)) \
+    $(foreach d,09 11 12 13 16 20 50 51 52 54 54-v4 55 56 59,ramips_mt7621_DEVICE_teltonika_rutm$(d)) \
+    $(foreach d,glinet_gl-x3000 glinet_gl-xe3000 teltonika_rutc50 z8102ax-64m z8102ax-128m z8102ax-emmc z8109ax-128m z8109ax-512m \
+        zbtlink_zbt-z8102ax zbtlink_zbt-z8102ax-v2 zbtlink_zbt-z8802be zbtlink_zbt-z8803be,mediatek_filogic_DEVICE_$(d))
+# TARGET_<device> in a single-device build, TARGET_DEVICE_<device> in a multi-profile one
+MY_DEPENDS += ($(subst $(space),||,$(strip $(foreach d,$(SMS_TOOL_DEVICES),TARGET_$(d) TARGET_DEVICE_$(d))))):luci-app-sms-tool
+
 define Package/$(PKG_NAME)
 SECTION:=OMR
 CATEGORY:=OpenMPTCProuter
