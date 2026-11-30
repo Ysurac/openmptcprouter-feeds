@@ -2920,6 +2920,17 @@ function interfaces_status()
 		end
 		return true
 	end
+	-- A VPS request gets at most what is left of the budget: two
+	-- status_vps_timeout (10 s) requests to a VPS that drops packets
+	-- ran past LuCI's 20 s
+	local function status_budget_timeout(t)
+		local left = status_deadline - os.time()
+		if left < 1 then
+			status_checks_skipped = true
+			return nil
+		end
+		return math.min(tonumber(t), left)
+	end
 
 	-- The same server names get resolved for every WAN; resolve each
 	-- (family, name) pair at most once per status call.
@@ -3141,8 +3152,9 @@ function interfaces_status()
 					-- brackets for the address asked, not for the proxy's:
 					-- an IPv6 first server address made a URL with none
 					-- and a token error on every poll
-					if mArray.openmptcprouter["service_addr_ip"] ~= "" or mArray.openmptcprouter["service_addr_ip6"] ~= "" then
-						vpsinfo_json = sys.exec("OMR_VPS_SERVER=" .. shell_quote(s[".name"]) .. " /bin/omr-vps-curl --max-time " .. timeout .. " -s -k -H " .. curl_auth_header(token) .. " " .. shell_quote("https://" .. url_host(serverip) .. ":" .. adminport .. "/status"))
+					local t = status_budget_timeout(timeout)
+					if t and (mArray.openmptcprouter["service_addr_ip"] ~= "" or mArray.openmptcprouter["service_addr_ip6"] ~= "") then
+						vpsinfo_json = sys.exec("OMR_VPS_SERVER=" .. shell_quote(s[".name"]) .. " /bin/omr-vps-curl --max-time " .. t .. " -s -k -H " .. curl_auth_header(token) .. " " .. shell_quote("https://" .. url_host(serverip) .. ":" .. adminport .. "/status"))
 					end
 					if vpsinfo_json ~= "" and vpsinfo_json ~= nil then
 						local status, vpsinfo = pcall(function()
@@ -3214,9 +3226,12 @@ function interfaces_status()
 						mArray.openmptcprouter["total_traffic"] = mArray.openmptcprouter["proxy_traffic"] + mArray.openmptcprouter["vpn_traffic"]
 					else
 						mArray.openmptcprouter["vps_admin"] = false
-						mArray.openmptcprouter["vps_admin_error_msg"] = "No result"
-						set_token_error(s[".name"])
-						mArray.openmptcprouter["vps_admin_error"] = true
+						-- not asked, the budget was spent: no error to report
+						if t then
+							mArray.openmptcprouter["vps_admin_error_msg"] = "No result"
+							set_token_error(s[".name"])
+							mArray.openmptcprouter["vps_admin_error"] = true
+						end
 					end
 				else
 					mArray.openmptcprouter["vps_admin"] = false
@@ -3225,10 +3240,11 @@ function interfaces_status()
 				end
 				if mArray.openmptcprouter["vps_admin"] == false then
 					local vpstest = ""
-					if mArray.openmptcprouter["service_addr_ip"] ~= "" or mArray.openmptcprouter["service_addr_ip6"] ~= "" then
-						vpstest = sys.exec("OMR_VPS_SERVER=" .. shell_quote(s[".name"]) .. " /bin/omr-vps-curl --max-time " .. timeout .. " -s -k " .. shell_quote("https://" .. url_host(serverip) .. ":" .. adminport .. "/"))
+					local t = status_budget_timeout(timeout)
+					if t and (mArray.openmptcprouter["service_addr_ip"] ~= "" or mArray.openmptcprouter["service_addr_ip6"] ~= "") then
+						vpstest = sys.exec("OMR_VPS_SERVER=" .. shell_quote(s[".name"]) .. " /bin/omr-vps-curl --max-time " .. t .. " -s -k " .. shell_quote("https://" .. url_host(serverip) .. ":" .. adminport .. "/"))
 					end
-					if vpstest == "" then
+					if t and vpstest == "" then
 						mArray.openmptcprouter["vps_admin_error_msg"] = mArray.openmptcprouter["vps_admin_error_msg"] .. " - No API script answer"
 					end
 					if file_exists("/tmp/omr-vps-pin/" .. s[".name"] .. ".mismatch") then
