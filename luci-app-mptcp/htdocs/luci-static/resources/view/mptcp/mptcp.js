@@ -248,6 +248,17 @@ return L.view.extend({
 		}, this));
 	};
 
+	// tcp_bbr.loss_thresh of OMR's BBRv3 kernel patch, in 1/256. Empty is the
+	// kernel default; also sent to the server, which sends the downloads.
+	o = s.option(form.ListValue, "bbr_loss_thresh", _("BBR loss tolerance"),_("Packet loss rate above which BBR stops increasing its rate. Raise it for radio links (4G/5G, fixed wireless, satellite) that lose packets without being congested. Also applied on the server."));
+	o.value('', _("Default (2%)"));
+	o.value('13', '5%');
+	o.value('26', '10%');
+	o.value('51', '20%');
+	o.depends('congestion', 'bbr');
+	// hidden with another congestion control: keep the value
+	o.retain = true;
+
 	if (parseFloat(boardinfo.kernel.substring(0,4)) >= 6) {
 		o = s.option(form.ListValue, "mptcp_pm_type", _("Path Manager type"));
 		o.value(0, _("In-kernel path manager"));

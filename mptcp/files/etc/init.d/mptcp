@@ -266,6 +266,15 @@ global_multipath_settings() {
 		fi
 	fi
 	[ -z "$congestion" ] || sysctl -qew net.ipv4.tcp_congestion_control="$congestion"
+	# BBRv3 loss threshold in 1/256, a parameter of OMR's kernel patch: unset
+	# puts the kernel default (5 = 2%) back. openmptcprouter-vps sends it to
+	# the VPS, which sends the download.
+	if [ -w /sys/module/tcp_bbr/parameters/loss_thresh ]; then
+		local bbr_loss_thresh
+		config_get bbr_loss_thresh globals bbr_loss_thresh "5"
+		echo "$bbr_loss_thresh" 2>/dev/null > /sys/module/tcp_bbr/parameters/loss_thresh || \
+			logger -t "MPTCP" "Invalid BBR loss threshold '$bbr_loss_thresh' (1-255)"
+	fi
 }
 
 interface_macaddr_count() {
