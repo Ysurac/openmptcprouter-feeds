@@ -40,7 +40,10 @@ for _lan_net in $_lan_networks; do
 	_dev=$(ubus call network.interface."$_lan_net" status 2>/dev/null | jsonfilter -q -e '@.l3_device' | tr -d "\n")
 	[ -z "$_dev" ] && _dev=$(uci -q get "network.$_lan_net.device")
 	[ -z "$_dev" ] && _dev=$(uci -q get "network.$_lan_net.ifname" 2>/dev/null | awk '{print $1}')
-	[ -n "$_dev" ] && _lan_iface="$_lan_iface $_dev"
+	# an alias (@lan) is not a device; a device shared by two networks counts once
+	case "$_dev" in ''|@*) continue ;; esac
+	case " $_lan_iface " in *" $_dev "*) continue ;; esac
+	_lan_iface="$_lan_iface $_dev"
 done
 _lan_iface="${_lan_iface# }"
 
@@ -48,8 +51,13 @@ _lan_iface="${_lan_iface# }"
 [ -z "$_lan_iface" ] && _lan_iface=$(uci -q get network.lan.ifname 2>/dev/null | awk '{print $1}')
 [ -z "$_lan_iface" ] && _lan_iface="br-lan"
 
-# Set interface list only when not already configured
-if ! uci -q get ndpid.main.interface >/dev/null; then
+# Set the interface list when not configured, or when it is the br-lan the
+# config used to ship and the LAN has no br-lan (a LAN on a plain port):
+# nDPId then fell back to the lan network's device alone, other LAN zone
+# networks were not captured, and LuCI showed br-lan.
+_cur="$(uci -q get ndpid.main.interface)"
+if [ -z "$_cur" ] || { [ "$_cur" = "br-lan" ] && case " $_lan_iface " in *" br-lan "*) false ;; *) true ;; esac; }; then
+	uci -q delete ndpid.main.interface
 	for _if in $_lan_iface; do
 		uci -q add_list ndpid.main.interface="$_if"
 	done
