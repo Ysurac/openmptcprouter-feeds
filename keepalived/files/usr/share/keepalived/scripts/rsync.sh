@@ -121,7 +121,10 @@ ha_sync_send() {
 	}
 
 	# shellcheck disable=SC2086
-	if rsync --out-format='%n' --dry-run -a --relative ${excludes} ${files_list} -e "ssh $ssh_options" --rsync-path="sudo rsync" "$ssh_remote":"$sync_dir" > "$changelog"; then
+	# --timeout (I/O): a peer gone mid-transfer (power, link) sends no RST,
+	# rsync waited forever holding the lock, and no file reached any peer
+	# again until a reboot
+	if rsync --timeout=60 --out-format='%n' --dry-run -a --relative ${excludes} ${files_list} -e "ssh $ssh_options" --rsync-path="sudo rsync" "$ssh_remote":"$sync_dir" > "$changelog"; then
 		count=$(wc -l "$changelog")
 		if [ "${count%% *}" = "0" ]; then
 			log_debug "all files are up to date"
@@ -139,7 +142,7 @@ ha_sync_send() {
 	fi
 
 	# shellcheck disable=SC2086
-	rsync -a --relative ${excludes} ${files_list} ${changelog} -e "ssh $ssh_options" --rsync-path="sudo rsync" "$ssh_remote":"$sync_dir" || {
+	rsync --timeout=60 -a --relative ${excludes} ${files_list} ${changelog} -e "ssh $ssh_options" --rsync-path="sudo rsync" "$ssh_remote":"$sync_dir" || {
 		log_err "rsync transfer failed for $address"
 		rm -f "$stamp"
 		update_last_sync_time "$cfg"
