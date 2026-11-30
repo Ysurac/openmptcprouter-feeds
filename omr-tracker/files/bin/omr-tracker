@@ -259,24 +259,17 @@ _failure_sleep() {
 	done
 }
 
-# Each hook runs in the command substitution that collects its output (with
-# the default TERM and INT handling, as traps are reset there), and the
-# commands it printed run in a subshell of their own, only when there are
-# any. Both used to run inside one more subshell: two forks per hook and per
-# run instead of one, with about 17 hooks.
+# Each hook runs in a subshell of its own (with the default TERM and INT
+# handling, as traps are reset there): one fork per hook and per run. What
+# it prints is dropped. It used to be eval'd as shell code, error messages
+# included: one quoting a value such as "$(...)" ran it as root.
 _post_tracking() {
-	local EVAL_OUTPUT
 	_log() {
 		logger -t "post-tracking-${tracker_bin##*/}" "$*"
 	}
 	for tracker_bin in /usr/share/omr/post-tracking.d/*; do
 		[ -x "$tracker_bin" ] || continue
-		EVAL_OUTPUT=$(. "$tracker_bin" 2>&1)
-		[ -n "$EVAL_OUTPUT" ] || continue
-		(
-			trap 'exit 0' TERM INT
-			eval "$EVAL_OUTPUT" >/dev/null 2>&1
-		)
+		( . "$tracker_bin" ) >/dev/null 2>&1
 	done
 }
 
