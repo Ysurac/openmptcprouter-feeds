@@ -602,7 +602,12 @@ OMR_TRACKER_PREV_STATUS=""
 # Set by the quality gate while quality_action backup keeps the link in
 # MPTCP as backup only
 OMR_TRACKER_DEGRADED=""
-_prev_degraded=""
+# Kept over a restart (a settings save reloads the tracker): its first cycle
+# has no previous status, and 003-up set the endpoint back to on
+[ "$OMR_TRACKER_CHECK_QUALITY" = "1" ] && [ "$OMR_TRACKER_QUALITY_ACTION" = "backup" ] && \
+	[ "$(uci -q -P /var/state get "openmptcprouter.${OMR_TRACKER_INTERFACE}.quality_backup")" = "1" ] && \
+	OMR_TRACKER_DEGRADED=1
+_prev_degraded="$OMR_TRACKER_DEGRADED"
 # A tracker (re)started while its WAN is still marked down (omr-tracker
 # restart, a reload for a settings change) has no previous status: its first
 # good probe made it OK at once, without the tries_up streak or the recovery
@@ -1220,8 +1225,8 @@ while true; do
 		_quality_status="$OMR_TRACKER_STATUS"
 		_quality_prev="$OMR_TRACKER_PREV_STATUS"
 		# A link the gate put in backup leaves it on the recovery limits, as
-		# a link the gate took down
-		[ -n "$OMR_TRACKER_DEGRADED" ] && [ "$_quality_prev" = "OK" ] && _quality_prev="ERROR"
+		# a link the gate took down, also on the first cycle after a restart
+		[ -n "$OMR_TRACKER_DEGRADED" ] && _quality_prev="ERROR"
 		if [ "$_quality_prev" = "OK" ] && [ "$OMR_TRACKER_STATUS" = "OK" ]; then
 			if [ -n "$OMR_TRACKER_LOSS" ] && [ -n "$OMR_TRACKER_FAILURE_LOSS" ] && [ "$OMR_TRACKER_LOSS" -ge "$OMR_TRACKER_FAILURE_LOSS" ]; then
 				OMR_TRACKER_STATUS="ERROR"
