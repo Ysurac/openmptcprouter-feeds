@@ -31,24 +31,32 @@ if [ -n "$OMR_TRACKER_INTERFACE" ] && [ -n "$OMR_TRACKER_DEVICE" ] && \
 	([ "$(uci -q get network.${OMR_TRACKER_INTERFACE}.multipath)" = "on" ] || [ "$(uci -q get network.${OMR_TRACKER_INTERFACE}.multipath)" = "master" ] || [ "$(uci -q get network.${OMR_TRACKER_INTERFACE}.multipath)" = "backup" ]); then
 	relevant=0
 	pinned=""
+	# what this WAN sends to the VPS: its rows, see below
+	_dscp_vps_sig="$(uci -q get network."${OMR_TRACKER_INTERFACE}".ip4table)"
+	_dscp_vps_due=""
 	for section in $(uci -q show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)=dscp_pin\$/\1/p"); do
 		dscp="$(uci -q get network.${section}.dscp)"
 		[ -z "$dscp" ] && continue
-		[ -n "$(uci -q get network.${section}.upload_interface)" ] && pinned="$pinned $dscp"
-		if [ "$(uci -q get network.${section}.upload_interface)" = "$OMR_TRACKER_INTERFACE" ]; then
+		_up="$(uci -q get network.${section}.upload_interface)"
+		_down="$(uci -q get network.${section}.download_interface)"
+		[ -n "$_up" ] && pinned="$pinned $dscp"
+		if [ "$_up" = "$OMR_TRACKER_INTERFACE" ]; then
 			/usr/sbin/mptcp-scheduler-dscp.sh set "$dscp" "${OMR_TRACKER_DEVICE}" 2>&1 >/dev/null
 			relevant=1
 		fi
 		# download_interface doesn't touch dscp_iface at all (that's a
 		# VPS-side/dscp_remote_ids concern), but this interface being
 		# named there still means the VPS sync below needs to run.
-		[ "$(uci -q get network.${section}.download_interface)" = "$OMR_TRACKER_INTERFACE" ] && relevant=1
+		[ "$_down" = "$OMR_TRACKER_INTERFACE" ] && relevant=1
+		[ "$_up" = "$OMR_TRACKER_INTERFACE" ] || [ "$_down" = "$OMR_TRACKER_INTERFACE" ] && \
+			_dscp_vps_sig="$_dscp_vps_sig $dscp:$_up:$_down"
 	done
 	# Only "set" was done here, so a row deleted on the DSCP routing page
 	# kept its class pinned until the next reboot: drop every class that
 	# no row pins to an upload interface any more. Only a removal counts:
 	# without the BPF map the script prints its error on stdout too.
-	/usr/sbin/mptcp-scheduler-dscp.sh prune $pinned 2>/dev/null | grep -q '^DSCP pin removed' && relevant=1
+	/usr/sbin/mptcp-scheduler-dscp.sh prune $pinned 2>/dev/null | grep -q '^DSCP pin removed' && \
+		relevant=1 && _dscp_vps_due=1
 	# Keep the VPS's own dscp_remote_ids map in sync so pins also hold for
 	# traffic the VPS sends (downloads) -- see openmptcprouter-vps's
 	# _set_mptcp_dscp_vps for details. Backgrounded: this is an HTTPS round
@@ -59,8 +67,45 @@ if [ -n "$OMR_TRACKER_INTERFACE" ] && [ -n "$OMR_TRACKER_DEVICE" ] && \
 	# means enabled (matches LuCI's Flag default="1", which omits writing
 	# UCI at all when left at its default) -- explicit opt-out for anyone
 	# who doesn't want this HTTPS round trip / VPS-side state at all.
+	#
+	# Only started when it has something to do, as 040-multipath-weight:
+	# getting to its cache through rc.common and the init script took about
+	# 20 processes on every cycle of every pinned WAN. Something to do: this
+	# WAN's rows, its ip4table or the routes to the VPSs (the first subflow's
+	# WAN) changed since the last start (kept in /var/state), a pin was
+	# pruned, a server has no cache (never synced, or rebooted), or the
+	# retry of a failed push is due.
 	if [ "$relevant" = "1" ] && [ "$(uci -q get network.globals.mptcp_dscp_weight_vps_sync)" != "0" ]; then
-		( /etc/init.d/openmptcprouter-vps set_mptcp_dscp_vps >/dev/null 2>&1 & )
+		. "${OMR_LIB_DIR:-/usr/share/omr/lib}/omr-state.sh"
+		_dscp_vps_now=$(date +%s)
+		_dscp_vps_check() {
+			local disabled username password port vpsip last wait _rest cache="/tmp/.mptcp_dscp_vps_pins-$1"
+			config_get disabled "$1" disabled
+			config_get username "$1" username
+			config_get password "$1" password
+			config_get port "$1" port
+			if [ "$disabled" = "1" ] || [ -z "$username" ] || [ -z "$password" ] || [ -z "$port" ]; then
+				return
+			fi
+			config_get vpsip "$1" ip
+			vpsip="${vpsip%% *}"
+			[ -n "$vpsip" ] && _dscp_vps_sig="$_dscp_vps_sig $1:$(ip -4 route show "$vpsip" 2>/dev/null | tr -s ' \n' '  ')"
+			if [ -f "${cache}.retry" ]; then
+				read -r last wait _rest < "${cache}.retry"
+				case "$last" in ''|*[!0-9]*) last=0 ;; esac
+				case "$wait" in ''|*[!0-9]*) wait=0 ;; esac
+				[ $((_dscp_vps_now - last)) -ge "$wait" ] && _dscp_vps_due=1
+			elif [ ! -f "$cache" ]; then
+				_dscp_vps_due=1
+			fi
+		}
+		config_load openmptcprouter
+		config_foreach _dscp_vps_check server
+		if [ -n "$_dscp_vps_due" ] || \
+		   [ "$(omr_state_get "openmptcprouter.${OMR_TRACKER_INTERFACE}.dscp_vps_sync")" != "$_dscp_vps_sig" ]; then
+			omr_state_set openmptcprouter "${OMR_TRACKER_INTERFACE}" dscp_vps_sync "$_dscp_vps_sig"
+			( /etc/init.d/openmptcprouter-vps set_mptcp_dscp_vps >/dev/null 2>&1 & )
+		fi
 	fi
 fi
 

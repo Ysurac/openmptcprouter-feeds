@@ -2357,6 +2357,29 @@ _get_dscp_vps_pin() {
 	dscp_pins="${dscp_pins}{\"dscp\":\"${dscp}\",\"remote_id\":${remote_id},\"remote_ids\":[${remote_ids}]}"
 }
 
+# The standalone pushes below (tracker hooks, every 5 minutes for
+# dscp_classify) use the stored token, as _set_bypass_ips_server does: each
+# one logged in, and _token_save wrote the new token to flash. _set_json
+# logs in again when the VPS refuses the token.
+_use_stored_token() {
+	token="$(uci -q get openmptcprouter.${servername}.token)"
+	server="$(uci -q get openmptcprouter.${servername}.ip | awk '{print $1}')"
+	serverport="$(uci -q get openmptcprouter.${servername}.port)"
+	[ -z "$server" ] && token=""
+	stored_token=""
+	[ -n "$token" ] && stored_token=1
+}
+
+# _set_json_stored <route> <settings>: _set_json, and with the stored token
+# no answer may mean its address is the one down: a login goes through the
+# others
+_set_json_stored() {
+	local r
+	r=$(_set_json "$1" "$2")
+	[ -z "$r" ] && [ "$stored_token" = "1" ] && r=$(token=""; _set_json "$1" "$2")
+	echo "$r"
+}
+
 # _vps_push_done <cache> <desired> <answer>: only what the VPS applied is
 # cached as in sync. Any answer was before, a refusal too (a 422, the 404 of
 # an omr-admin without the route): it was never sent again. What it did not
@@ -2422,7 +2445,7 @@ _set_mptcp_dscp_vps() {
 		return
 	fi
 	_vps_push_wait "$dscp_vps_pins_cache" "$desired" && return
-	result=$(_set_json "mptcp_dscp" "{\"pins\":${desired}}")
+	result=$(_set_json_stored "mptcp_dscp" "{\"pins\":${desired}}")
 	_vps_push_done "$dscp_vps_pins_cache" "$desired" "$result"
 	[ -n "$result" ] && echo "$result"
 }
@@ -2443,7 +2466,7 @@ set_mptcp_dscp_vps() {
 	[ -z "$(uci -q get openmptcprouter.${servername}.username)" ] && return
 	[ -z "$(uci -q get openmptcprouter.${servername}.password)" ] && return
 	[ -z "$(uci -q get openmptcprouter.${servername}.port)" ] && return
-	token=""
+	_use_stored_token
 	_set_mptcp_dscp_vps
 }
 
@@ -2513,7 +2536,7 @@ _set_mptcp_weight_vps() {
 		return
 	fi
 	_vps_push_wait "$weight_vps_pins_cache" "$desired" && return
-	result=$(_set_json "mptcp_weight" "{\"weights\":${desired}}")
+	result=$(_set_json_stored "mptcp_weight" "{\"weights\":${desired}}")
 	_vps_push_done "$weight_vps_pins_cache" "$desired" "$result"
 	[ -n "$result" ] && echo "$result"
 }
@@ -2532,7 +2555,7 @@ set_mptcp_weight_vps() {
 	[ -z "$(uci -q get openmptcprouter.${servername}.username)" ] && return
 	[ -z "$(uci -q get openmptcprouter.${servername}.password)" ] && return
 	[ -z "$(uci -q get openmptcprouter.${servername}.port)" ] && return
-	token=""
+	_use_stored_token
 	_set_mptcp_weight_vps
 }
 
@@ -2567,7 +2590,7 @@ set_mptcp_pins_vps() {
 	[ -z "$(uci -q get openmptcprouter.${servername}.username)" ] && return
 	[ -z "$(uci -q get openmptcprouter.${servername}.password)" ] && return
 	[ -z "$(uci -q get openmptcprouter.${servername}.port)" ] && return
-	token=""
+	_use_stored_token
 	_set_mptcp_pins_vps
 }
 
@@ -2652,6 +2675,17 @@ _set_dscp_classify_vps() {
 		return
 	fi
 	echo "$now" > "$dscp_classify_ts"
+	# A refusal is not sent again before its wait is over (an hour for a
+	# read only user), whatever the entries are: they change all the time.
+	# It logged in and was refused every 5 minutes.
+	if [ -f "$dscp_classify_cache.retry" ]; then
+		local rlast rwait
+		read -r rlast rwait _ < "$dscp_classify_cache.retry"
+		case "$rlast$rwait" in
+			''|*[!0-9]*) ;;
+			*) [ "$((now - rlast))" -lt "$rwait" ] && return ;;
+		esac
+	fi
 
 	for class in cs0 cs1 cs2 cs3 cs4 cs5 cs6 cs7 ef; do
 		_get_dscp_classify_entries "$class"
@@ -2661,8 +2695,8 @@ _set_dscp_classify_vps() {
 		echo 1
 		return
 	fi
-	result=$(_set_json "dscp_classify" "{\"entries\":${desired}}")
-	[ "$(_parse_result "$result")" = "done" ] && echo "$desired" > "$dscp_classify_cache"
+	result=$(_set_json_stored "dscp_classify" "{\"entries\":${desired}}")
+	_vps_push_done "$dscp_classify_cache" "$desired" "$result"
 	[ -n "$result" ] && echo "$result"
 }
 
@@ -2680,7 +2714,7 @@ set_dscp_classify_vps() {
 	[ -z "$(uci -q get openmptcprouter.${servername}.username)" ] && return
 	[ -z "$(uci -q get openmptcprouter.${servername}.password)" ] && return
 	[ -z "$(uci -q get openmptcprouter.${servername}.port)" ] && return
-	token=""
+	_use_stored_token
 	_set_dscp_classify_vps
 }
 
