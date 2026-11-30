@@ -15,7 +15,7 @@
 # link-local and ULA addresses say nothing about the user and a lot about
 # LAN/WAN overlaps: they stay readable, as does a /prefix.
 uci show | \
-    sed -e "/^[^=]*\.[^.=]*\(password\|key\|secret\|psk\|pincode\|token\|user_id\|passphrase\)[^.=]*=/s/=.*/='xxxxxx'/" \
+    sed -e "/^[^=]*\.[^.=]*\(password\|key\|secret\|psk\|pincode\|token\|user_id\|passphrase\|credential\)[^.=]*=/s/=.*/='xxxxxx'/" \
 	-e "/detected_public_ipv4=/s/......$/xxxxxx'/" \
 	-e "/detected_ss_ipv4=/s/......$/xxxxxx'/" \
 	-e "/detected_public_ipv6=/s/......$/xxxxxx'/" \
