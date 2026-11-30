@@ -44,30 +44,30 @@ set_ipv6_state() {
 
 	if [ "$disable_ipv6" = "1" ]; then
 		logger -t "omr-6in4" "Disable IPv6"
-		if [ "$disable_6in4" != "1" ]; then
-			uci -q batch <<-EOF >/dev/null
-				del_list v2ray.main.inbounds="omr6"
-				commit v2ray
-				del_list xray.main.inbounds="omr6"
-				commit xray
-			EOF
+		# Runs on every boot and apply: only what changes is committed.
+		# unbound's protocol is left to 001-initialize, which sets it from
+		# the IPv6 routes every minute.
+		local p
+		for p in v2ray xray; do
+			if uci -q get "$p.main.inbounds" | grep -qw omr6; then
+				uci -q del_list "$p.main.inbounds=omr6"
+				uci -q commit "$p"
+			fi
+		done
+		if uci -q get dhcp.dnsmasq1 >/dev/null && [ "$(uci -q get dhcp.dnsmasq1.filter_aaaa)" != "1" ]; then
+			uci -q set dhcp.dnsmasq1.filter_aaaa='1'
+			uci -q commit dhcp
+			/etc/init.d/dnsmasq reload
 		fi
-		uci -q batch <<-EOF >/dev/null
-    			set unbound.@unbound[-1].protocol='ip4_only'
-			commit unbound
-		EOF
-		uci -q batch <<-EOF >/dev/null
-			set dhcp.dnsmasq1.filter_aaaa='1'
-			commit dhcp
-		EOF
+		# "::" takes IPv4 too: the proxies are not restarted for this
+		ss_address_changed=0
 		config_load shadowsocks-libev
 		config_foreach set_shadowsocks_address ss_redir "0.0.0.0"
+		[ "$ss_address_changed" = "1" ] && uci -q commit shadowsocks-libev
+		ss_address_changed=0
 		config_load shadowsocks-rust
 		config_foreach set_shadowsocks_rust_address ss_redir "0.0.0.0"
-		uci -q batch <<-EOF >/dev/null
-			commit shadowsocks-libev
-			commit shadowsocks-rust
-		EOF
+		[ "$ss_address_changed" = "1" ] && uci -q commit shadowsocks-rust
 		if [ "$(uci -q get omr-tracker.defaults.family)" != "ipv4" ]; then
 			uci -q batch <<-EOF >/dev/null
 				set omr-tracker.defaults.family='ipv4'
@@ -96,11 +96,14 @@ set_ipv6_state() {
 			set unbound.@unbound[-1].protocol='mixed'
 			commit unbound
 		EOF
+		local aaaa_filtered="$(uci -q get dhcp.dnsmasq1.filter_aaaa)"
 		uci -q batch <<-EOF >/dev/null
 			commit network
 			delete dhcp.dnsmasq1.filter_aaaa
 			commit dhcp
 		EOF
+		# set while IPv6 was off: dnsmasq keeps dropping AAAA until reloaded
+		[ "$aaaa_filtered" = "1" ] && /etc/init.d/dnsmasq reload
 
 		# This runs on every boot and every status-page apply: restarting a
 		# proxy whose listen address is already "::" only cuts the proxied
@@ -150,15 +153,17 @@ set_ipv6_state() {
 		fi
 
 		rm -f /etc/wgetrc
-	fi
-	# A restart drops odhcpd's RA/DHCPv6 state for the whole LAN: only do it
-	# when this pass changed the dhcp/network config or odhcpd is not running.
-	if [ "$(uci -q show dhcp; uci -q show network)" != "$ipv6_conf_before" ] || \
-	   ! /etc/init.d/odhcpd status >/dev/null 2>&1; then
-		/etc/init.d/odhcpd restart
-	fi
-	if [ "$previous" != "1" ]; then
-		env -i /bin/ubus call network reload
+
+		# A restart drops odhcpd's RA/DHCPv6 state for the whole LAN: only do
+		# it when this pass changed the dhcp/network config or odhcpd is not
+		# running. With IPv6 off, start_service stops odhcpd.
+		if [ "$(uci -q show dhcp; uci -q show network)" != "$ipv6_conf_before" ] || \
+		   ! /etc/init.d/odhcpd status >/dev/null 2>&1; then
+			/etc/init.d/odhcpd restart
+		fi
+		if [ "$previous" != "1" ]; then
+			env -i /bin/ubus call network reload
+		fi
 	fi
 }
 
@@ -242,6 +247,8 @@ start_service() {
 			config_load network
 			config_foreach set_ipv6_state_intf interface
 		fi
+		# trackers, DNS and proxies to IPv4 only
+		set_ipv6_state
 		ifdown omr6in4
 		[ -z "$(/etc/init.d/odhcpd status | grep inactive)" ] && /etc/init.d/odhcpd stop
 		return
