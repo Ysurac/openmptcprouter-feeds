@@ -179,7 +179,7 @@ return L.view.extend({
 		s.addremove = false;
 
 		o = s.option(form.Value, 'control_port', _('Port'));
-		o.description = _('TCP port for the JSON control API (leave empty to disable)');
+		o.description = _('TCP port for the JSON control API, used to add and remove paths on failover (default: 9091)');
 		o.datatype = 'port';
 		o.placeholder = '9091';
 		o.rmempty = true;
