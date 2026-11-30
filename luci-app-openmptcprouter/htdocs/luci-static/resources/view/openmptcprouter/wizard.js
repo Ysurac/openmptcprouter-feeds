@@ -987,6 +987,7 @@ return view.extend({
 		o.value('world', _('World'));
 		o.value('china', _('China'));
 		o.value('europe', _('Europe'));
+		o.value('france', _('France'));
 		o.value('usa', _('USA'));
 		o.value('custom', _('Custom'));
 		/* a hosts group defined on the OMR-Tracker page: shown as the
