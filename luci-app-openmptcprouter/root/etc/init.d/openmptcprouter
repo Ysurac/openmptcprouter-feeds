@@ -209,7 +209,7 @@ _omr_defaultgw_purge() {
 }
 
 omr_defaultgw() {
-	local block=0 fam previous
+	local block=0 fam previous ks
 	local omr_defaultgw_wan_devices="" omr_defaultgw_vps_name="" omr_defaultgw_vps_ips="" ip
 
 	previous="$(omr_state_get openmptcprouter.omr.defaultgw)"
@@ -233,6 +233,16 @@ omr_defaultgw() {
 		# default routes back in the main table
 		omr_state_set openmptcprouter omr defaultgw 1
 		/etc/init.d/mptcp reload >/dev/null 2>&1 &
+	fi
+
+	# The kill switch firewall rule (uci-defaults 1980-omr-firewall) follows
+	# the option, wherever the option was changed from
+	ks=0
+	[ "$(uci -q get openmptcprouter.settings.defaultgw)" = "0" ] && ks=1
+	if [ -n "$(uci -q get firewall.omr_killswitch)" ] && [ "$(uci -q get firewall.omr_killswitch.enabled)" != "$ks" ]; then
+		uci -q set firewall.omr_killswitch.enabled="$ks"
+		uci -q commit firewall
+		/etc/init.d/firewall reload >/dev/null 2>&1
 	fi
 
 	for fam in 4 6; do

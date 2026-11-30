@@ -251,6 +251,29 @@ if [ "$(uci -q get firewall.blockquicproxy)" = "" ]; then
 	EOF
 fi
 
+# Kill switch, enabled with "Disable default gateway" (/etc/init.d/openmptcprouter
+# keeps it in step): new LAN connections may not leave by a WAN outside the
+# VPN, unless omr-bypass (or another policy) marked them to. The routes alone
+# left a WAN without defaultroute=0 and native IPv6 open.
+if [ "$(uci -q get firewall.omr_killswitch)" = "" ]; then
+	_ks=0
+	[ "$(uci -q get openmptcprouter.settings.defaultgw)" = "0" ] && _ks=1
+	uci -q batch <<-EOF >/dev/null
+		set firewall.omr_killswitch=rule
+		set firewall.omr_killswitch.name='Kill-Switch'
+		set firewall.omr_killswitch.src='lan'
+		set firewall.omr_killswitch.dest='wan'
+		set firewall.omr_killswitch.proto='all'
+		set firewall.omr_killswitch.mark='0x0'
+		set firewall.omr_killswitch.target='REJECT'
+		set firewall.omr_killswitch.enabled='$_ks'
+	EOF
+	# fw4 applies rules in section order: put it ahead of Allow-Lan-to-Wan
+	_pos="$(uci -X show firewall | awk -F'[.=]' 'NF == 3 { if ($3 == "rule") { print i; exit } i++ }')"
+	[ -n "$_pos" ] && uci -q reorder firewall.omr_killswitch="$_pos"
+	uci -q commit firewall
+fi
+
 if [ "$(uci -q get firewall.allowicmpipv6)" = "" ]; then
 	uci -q batch <<-EOF >/dev/null
 		set firewall.allowicmpipv6=rule

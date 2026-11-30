@@ -322,7 +322,7 @@ return view.extend({
 
 		o = s.taboption('other', form.Flag, 'defaultgw',
 			_('Disable default gateway'),
-			_('Disable default gateway, no internet if VPS are down'));
+			_("Kill switch: no Internet while the VPS are down. New LAN connections that would leave by a WAN outside the VPN are blocked, native IPv6 and a modem's page included, unless an OMR-Bypass rule sends them there."));
 		o.enabled = '0'; o.disabled = '1';
 		/* Same rmempty/default collision as disable_ipv6 above (#4352) */
 		o.default = '1'; /* unset = default gateway enabled */
