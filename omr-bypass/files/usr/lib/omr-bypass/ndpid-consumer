@@ -88,7 +88,9 @@ for entry in $proto_list; do
 		logger -t omr-bypass "nDPId consumer: invalid entry '$bp:$intf:$dscp:$tcpudp' ignored"
 		continue
 	fi
-	_list="$_list $entry"
+	# lowercased here once, kept with the entry: "<proto lowercased>=<entry>"
+	# (no "=" in a valid proto). The set names keep the proto's case.
+	_list="$_list $(printf '%s' "$bp" | tr '[:upper:]' '[:lower:]')=$entry"
 done
 proto_list="${_list# }"
 [ -z "$proto_list" ] && exit 1
@@ -155,11 +157,13 @@ while true; do
 			continue
 		fi
 
-		# Normalize nDPI proto string (e.g. "TLS.Google" -> app="google", base="tls")
-		app=$(echo "$proto_str" | tr '.' '\n' | tail -1 | tr '[:upper:]' '[:lower:]')
-		base=$(echo "$proto_str" | tr '.' '\n' | head -1 | tr '[:upper:]' '[:lower:]')
+		# One fork per flow: about 8 per rule entry and flow before (a
+		# category rule is one entry per protocol of the category)
+		proto_lc=$(printf '%s' "$proto_str" | tr '[:upper:]' '[:lower:]')
 
-		for entry in $proto_list; do
+		for pair in $proto_list; do
+			bp_lc="${pair%%=*}"
+			entry="${pair#*=}"
 			# proto:intf:intfid:dscp:family:tcpudp, any field but proto
 			# may be empty and an older list has fewer fields: pad, then
 			# split
@@ -181,29 +185,28 @@ while true; do
 				all:*|srv_vpn1:*) ;;
 				*:tcp|*:udp) _p="_$tcpudp" ;;
 			esac
-			bp_lower=$(echo "$bp" | tr '[:upper:]' '[:lower:]')
-			if [ "$bp_lower" = "$app" ] || [ "$bp_lower" = "$base" ] || \
-			   echo "$proto_str" | grep -qi "^${bp}$" || \
-			   echo "$proto_str" | grep -qi "\.${bp}$" || \
-			   echo "$proto_str" | grep -qi "^${bp}\."; then
-				# Routing-bypass fwmark and DSCP marking are independent --
-				# a rule can have an interface, a dscp class, or both (same
-				# convention as _bypass_asn/_dscp_ip for the static lists).
-				if [ "$is_v6" = "1" ]; then
-					if [ "$intf" = "all" ]; then
-						nft add element inet fw4 bypass6_${bp} { "$dst_ip" } 2>/dev/null
-					elif [ -n "$intf" ]; then
-						nft add element inet fw4 omr_dst_bypass_${intf}_6${_p} { "$dst_ip" } 2>/dev/null
-					fi
-					[ -n "$dscp" ] && nft add element inet fw4 omr_dst_bypass_dscp_${dscp}_6 { "$dst_ip" } 2>/dev/null
-				else
-					if [ "$intf" = "all" ]; then
-						nft add element inet fw4 bypass_${bp} { "$dst_ip" } 2>/dev/null
-					elif [ -n "$intf" ]; then
-						nft add element inet fw4 omr_dst_bypass_${intf}_4${_p} { "$dst_ip" } 2>/dev/null
-					fi
-					[ -n "$dscp" ] && nft add element inet fw4 omr_dst_bypass_dscp_${dscp}_4 { "$dst_ip" } 2>/dev/null
+			# the whole nDPI name ("TLS.Google"), its app or its base
+			case "$proto_lc" in
+				"$bp_lc"|*".$bp_lc"|"$bp_lc".*) ;;
+				*) continue ;;
+			esac
+			# Routing-bypass fwmark and DSCP marking are independent --
+			# a rule can have an interface, a dscp class, or both (same
+			# convention as _bypass_asn/_dscp_ip for the static lists).
+			if [ "$is_v6" = "1" ]; then
+				if [ "$intf" = "all" ]; then
+					nft add element inet fw4 bypass6_${bp} { "$dst_ip" } 2>/dev/null
+				elif [ -n "$intf" ]; then
+					nft add element inet fw4 omr_dst_bypass_${intf}_6${_p} { "$dst_ip" } 2>/dev/null
 				fi
+				[ -n "$dscp" ] && nft add element inet fw4 omr_dst_bypass_dscp_${dscp}_6 { "$dst_ip" } 2>/dev/null
+			else
+				if [ "$intf" = "all" ]; then
+					nft add element inet fw4 bypass_${bp} { "$dst_ip" } 2>/dev/null
+				elif [ -n "$intf" ]; then
+					nft add element inet fw4 omr_dst_bypass_${intf}_4${_p} { "$dst_ip" } 2>/dev/null
+				fi
+				[ -n "$dscp" ] && nft add element inet fw4 omr_dst_bypass_dscp_${dscp}_4 { "$dst_ip" } 2>/dev/null
 			fi
 		done
 	done
