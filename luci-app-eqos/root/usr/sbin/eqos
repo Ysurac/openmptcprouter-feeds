@@ -1,0 +1,128 @@
+#!/bin/sh
+#
+# Per-client speed limits.
+#
+# Shaped on the LAN device, never on the WANs: behind ShadowSocks/V2Ray/XRay
+# and MPTCP a client's connection leaves the router on several WANs from a
+# local socket, so only the LAN side still sees the client. Download is the
+# LAN device egress, upload its ingress redirected to an IFB. SQM (on the
+# WANs) and omr-dscp (nft DSCP marks, untouched by tc) keep working.
+#
+# Clients without a limit go through HTB's direct queue: no class, no rate.
+
+. /lib/functions.sh
+. /lib/functions/network.sh
+
+HANDLE=e0
+STATE=/var/run/eqos.devs
+
+_tc() {
+	local out
+	out="$(tc "$@" 2>&1)" || logger -t eqos "tc $*: $out"
+}
+
+_ifb() {
+	printf 'eq-%s' "$1" | cut -c1-15
+}
+
+# The same check as the mptcp init script: SQM owns this device's qdiscs
+_sqm_on() {
+	local dev="$1" sec
+	[ -f "/var/run/sqm/${dev}.state" ] && return 0
+	for sec in $(uci -q show sqm | sed -n "s/^sqm\.\([^.]*\)\.interface='${dev}'\$/\1/p"); do
+		[ "$(uci -q get sqm.${sec}.enabled)" = "1" ] && return 0
+	done
+	return 1
+}
+
+stop_qos() {
+	local dev
+	[ -f "$STATE" ] || return 0
+	while read -r dev; do
+		tc qdisc show dev "$dev" root 2>/dev/null | grep -q "^qdisc htb ${HANDLE}: " &&
+			tc qdisc del dev "$dev" root
+		tc qdisc del dev "$dev" ingress 2>/dev/null
+		ip link del "$(_ifb "$dev")" 2>/dev/null
+	done < "$STATE"
+	rm -f "$STATE"
+}
+
+setup_dev() {
+	local dev="$1" ifb
+	ifb="$(_ifb "$dev")"
+	# a bridge has no tx queue: HTB's direct queue would be 2 packets long
+	_tc qdisc replace dev "$dev" root handle ${HANDLE}: htb direct_qlen 1000
+	_tc qdisc replace dev "$dev" handle ffff: ingress
+	ip link add "$ifb" type ifb 2>/dev/null
+	ip link set "$ifb" up
+	_tc qdisc replace dev "$ifb" root handle ${HANDLE}: htb direct_qlen 1000
+	echo "$dev" >> "$STATE"
+}
+
+add_rule() {
+	local cfg="$1" dev="$2" ifb ip download upload enabled proto prio dst src cls
+	config_get_bool enabled "$cfg" enabled 1
+	config_get ip "$cfg" ip
+	config_get download "$cfg" download
+	config_get upload "$cfg" upload
+	[ "$enabled" = "1" ] && [ -n "$ip" ] || return 0
+	# the kernel takes a single protocol per filter prio
+	if echo "$ip" | grep -Eq '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$'; then
+		proto=all; prio=10; dst="ether dst $ip"; src="ether src $ip"
+	elif [ "${ip#*:}" != "$ip" ]; then
+		proto=ipv6; prio=30; dst="ip6 dst $ip"; src="ip6 src $ip"
+	else
+		proto=ip; prio=20; dst="ip dst $ip"; src="ip src $ip"
+	fi
+	rule=$((rule + 1))
+	cls="$(printf '%x' $((rule + 15)))"
+	ifb="$(_ifb "$dev")"
+	case "$download" in ""|0|0.0) ;; *)
+		_tc class add dev "$dev" parent ${HANDLE}: classid ${HANDLE}:$cls htb rate ${download}mbit ceil ${download}mbit
+		_tc qdisc add dev "$dev" parent ${HANDLE}:$cls fq_codel
+		_tc filter add dev "$dev" parent ${HANDLE}: protocol $proto prio $prio u32 match $dst flowid ${HANDLE}:$cls
+	;; esac
+	case "$upload" in ""|0|0.0) ;; *)
+		_tc filter add dev "$dev" parent ffff: protocol $proto prio $prio u32 match $src action mirred egress redirect dev "$ifb"
+		_tc class add dev "$ifb" parent ${HANDLE}: classid ${HANDLE}:$cls htb rate ${upload}mbit ceil ${upload}mbit
+		_tc qdisc add dev "$ifb" parent ${HANDLE}:$cls fq_codel
+		_tc filter add dev "$ifb" parent ${HANDLE}: protocol $proto prio $prio u32 match $src flowid ${HANDLE}:$cls
+	;; esac
+}
+
+start_net() {
+	local net="$1" dev rule=0
+	network_get_device dev "$net"
+	[ -n "$dev" ] || return 0
+	grep -qx "$dev" "$STATE" 2>/dev/null && return 0
+	if _sqm_on "$dev"; then
+		logger -t eqos "SQM is enabled on $dev ($net): no client speed limit there"
+		return 0
+	fi
+	setup_dev "$dev"
+	config_foreach add_rule device "$dev"
+}
+
+start_qos() {
+	local networks net
+	[ "$(uci -q get eqos.@eqos[0].enabled)" = "1" ] || return 0
+	networks="$(uci -q get eqos.@eqos[0].network)"
+	config_load eqos
+	for net in ${networks:-lan}; do
+		start_net "$net"
+	done
+}
+
+case "$1" in
+	stop)
+		stop_qos
+	;;
+	start)
+		stop_qos
+		start_qos
+	;;
+	*)
+		echo "Usage: $0 start|stop"
+		exit 1
+	;;
+esac
