@@ -1038,12 +1038,6 @@ _get_vpsip() {
 _get_vps_config() {
 	[ -z "$vps_config" ] && vps_config=$(_get_json "config")
 	[ -z "$vps_config" ] && return
-	vps_lastchange="$(echo "$vps_config" | jsonfilter -q -e '@.vps.lastchange')"
-	# _config_service has just applied this answer: the local lastchange is
-	# only updated at its end, so it was applied a second time in the same pull
-	if [ "$vps_config_applied" != "$servername" ] && [ -n "$(uci -q get openmptcprouter.${servername}.lastchange)" ] && [ -n "$vps_lastchange" ] && [ "$vps_lastchange" -gt "$(uci -q get openmptcprouter.${servername}.lastchange)" ]; then
-		_set_config_from_vps
-	fi
 
 	piholeomr="$(uci -q get openmptcprouter.${servername}.pihole)"
 	pihole="$(echo "$vps_config" | jsonfilter -q -e '@.pihole.state')"
@@ -3685,10 +3679,6 @@ _set_config_from_vps() {
 	logger -t "OMR-VPS" "Get config from server ${servername}..."
 	# get VPS ip
 	_get_vpsip
-	vps_lastchange="$(echo "$vps_config" | jsonfilter -q -e '@.vps.lastchange')"
-	lastchange="$(uci -q get openmptcprouter.${servername}.lastchange)"
-	[ -z "$lastchange" ] && lastchange=0
-	#[ -n "$lastchange" ] && [ -n "$vps_lastchange" ] && [ "$lastchange" -gt "$vps_lastchange" ] && return
 	user_permission="$(echo "$vps_config" | jsonfilter -q -e '@.user.permission')"
 	[ -z "$user_permission" ] && user_permission="rw"
 
@@ -3715,7 +3705,7 @@ _set_config_from_vps() {
 
 	# Set current VPN
 	current_vpn="$(uci -q get openmptcprouter.settings.vpn)"
-	if [ -z "$current_vpn" ] || ([ -n "$vps_lastchange" ] && [ "$vps_lastchange" -gt "$lastchange" ]) || [ "$user_permission" = "ro" ]; then
+	if [ -z "$current_vpn" ] || [ "$user_permission" = "ro" ]; then
 		current_vpn="$(echo "$vps_config" | jsonfilter -q -e '@.vpn.current')"
 		if [ -n "$current_vpn" ]; then
 			uci -q batch <<-EOF >/dev/null
@@ -3727,7 +3717,7 @@ _set_config_from_vps() {
 
 	# Set current Proxy
 	current_proxy="$(uci -q get openmptcprouter.settings.proxy)"
-	if [ -z "$current_proxy" ] || ([ -n "$vps_lastchange" ] && [ "$vps_lastchange" -gt "$lastchange" ]) || [ "$user_permission" = "ro" ]; then
+	if [ -z "$current_proxy" ] || [ "$user_permission" = "ro" ]; then
 		proxy_before="$current_proxy"
 		proxy_engines_before="$(_proxy_engines)"
 		current_proxy="$(echo "$vps_config" | jsonfilter -q -e '@.proxy.current')"
@@ -4843,10 +4833,8 @@ _config_service() {
 	# every server's, not only the config server's (start_service commits)
 	_set_wgkey_from_vps && wgkey_changed=1
 	user_permission="$(echo "$vps_config" | jsonfilter -q -e '@.user.permission')"
-	vps_config_applied=""
 	[ "$(uci -q get openmptcprouter.${servername}.get_config)" = "1" ] && _is_config_server "$servername" && {
 		_set_config_from_vps
-		vps_config_applied="$servername"
 		_get_gre_tunnel
 		_get_vps_config
 	}
@@ -4939,8 +4927,8 @@ _config_service() {
 	}
 	if [ "$error" = 0 ]; then
 		#logger -t "OMR-VPS" "No errors"
-		uci -q set openmptcprouter.${servername}.lastchange=$(date "+%s")
-		[ -n "$vps_config" ] && uci -q set openmptcprouter.settings.firstboot=0
+		[ -n "$vps_config" ] && [ "$(uci -q get openmptcprouter.settings.firstboot)" != "0" ] && \
+			uci -q set openmptcprouter.settings.firstboot=0
 	else
 		logger -t "OMR-VPS" "Setting server config error, try again"
 	fi
