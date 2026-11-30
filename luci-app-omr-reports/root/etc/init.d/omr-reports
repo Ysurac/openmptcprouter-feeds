@@ -1,0 +1,71 @@
+#!/bin/sh /etc/rc.common
+# Collects the flow events of nDPId for the traffic reports
+
+START=99
+STOP=10
+USE_PROCD=1
+
+# nDPId ships disabled: the reports turn it on, and record what they turned on
+# (ndpid.main.omr_reports) to turn it off again with them, unless omr-bypass
+# detects protocols with it (its ndpid-consumer runs)
+_ndpid_on() {
+	local s mark
+	mark="$(uci -q get ndpid.main.omr_reports)"
+	for s in main distributor; do
+		[ "$(uci -q get "ndpid.$s.enabled")" = "1" ] && continue
+		uci -q set "ndpid.$s.enabled=1"
+		mark="${mark:+$mark }$s"
+	done
+	if [ -n "$(uci -q changes ndpid)" ]; then
+		uci -q set "ndpid.main.omr_reports=$mark"
+		uci -q commit ndpid
+	fi
+	pidof ndpisrvd >/dev/null 2>&1 || /etc/init.d/ndpisrvd start >/dev/null 2>&1
+	pidof ndpid >/dev/null 2>&1 || /etc/init.d/ndpid start >/dev/null 2>&1
+}
+
+ndpid_off() {
+	local mark s pid
+	mark="$(uci -q get ndpid.main.omr_reports)"
+	[ -n "$mark" ] || return 0
+	uci -q delete ndpid.main.omr_reports
+	pid="$(cat /var/run/omr-bypass-ndpid.pid 2>/dev/null)"
+	if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+		for s in $mark; do
+			case "$s" in main|distributor) uci -q set "ndpid.$s.enabled=0" ;; esac
+		done
+		/etc/init.d/ndpid stop >/dev/null 2>&1
+		/etc/init.d/ndpisrvd stop >/dev/null 2>&1
+	fi
+	uci -q commit ndpid
+}
+
+EXTRA_COMMANDS="ndpid_off"
+
+start_service() {
+	local enabled
+	config_load omr-reports
+	config_get_bool enabled settings enabled 0
+	if [ "$enabled" != "1" ]; then
+		ndpid_off
+		return 0
+	fi
+	_ndpid_on
+	procd_open_instance collector
+	procd_set_param command /usr/bin/omr-reports collect
+	# a reload with new settings restarts it; the live day file, written
+	# each minute, is where the new one goes on from
+	procd_set_param file /etc/config/omr-reports
+	# nc ends when ndpisrvd restarts: connect again
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+}
+
+# the day collected so far, to flash
+stop_service() {
+	/usr/bin/omr-reports save
+}
+
+service_triggers() {
+	procd_add_reload_trigger omr-reports
+}

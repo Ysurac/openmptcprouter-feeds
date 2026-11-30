@@ -1,0 +1,749 @@
+#!/usr/bin/ucode
+// Copyright (C) 2026 Ycarus (Yannick Chabanois) <ycarus@zugaina.org> for OpenMPTCProuter
+//
+// This is free software, licensed under the GNU General Public License v2.
+// See /LICENSE for more information.
+//
+// Traffic reports per device, application and website, from the flow
+// events nDPId sends through ndpisrvd.
+//
+// Usage: omr-reports collect [file]   read the events (ndpisrvd, or a file)
+//        omr-reports save             copy the live day files to db_dir
+//        omr-reports cron             compact old days, send the mail summary
+//        omr-reports report <period> [YYYYMMDD] [device]
+//        omr-reports rpc list|call <method>   (rpcd plugin)
+//
+// The day being collected is in /var/run/omr-reports (tmpfs, written each
+// minute) and copied to db_dir every save_minutes, at stop and at the end of
+// the day. A day file: { date, devices: { <mac>: { ip, rx, tx,
+// apps: { <app>: [rx, tx] }, hosts: { <host>: [bytes, flows, last seen] } } },
+// cats: { <app>: <category> } }. After HOST_DAYS days, days are merged into
+// a month file (YYYYMM.json) without the hosts.
+
+'use strict';
+
+import * as fs from 'fs';
+import { cursor } from 'uci';
+
+const LIVE_DIR = '/var/run/omr-reports';
+const DEF_DB = '/etc/omr-reports';
+const HOST_DAYS = 31;
+const MAX_DEVICES = 256;
+const MAX_APPS = 200;
+const MAX_HOSTS = 300;
+const MAX_FLOWS = 50000;
+// the websites a past day keeps per device on flash
+const DAY_HOSTS = 50;
+// a flow without events for longer missed its end: nDPId sends a TCP
+// update every 7440 s at most
+const FLOW_TTL = 3 * 3600;
+// their hostname is a query or a client name, not a website
+const NO_HOST = { DNS: 1, MDNS: 1, LLMNR: 1, NetBIOS: 1, DHCP: 1, DHCPV6: 1, NTP: 1, SSDP: 1 };
+const EVENTS = { 'new': 1, detected: 1, 'detection-update': 1, guessed: 1, 'not-detected': 1, update: 1, end: 1, idle: 1 };
+const RE_MAC = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/;
+const RE_IP = /^[0-9a-fA-F.:]{2,45}$/;
+
+function conf() {
+	let c = cursor();
+	let s = c.get_all('omr-reports', 'settings') || {};
+	let db = s.db_dir || DEF_DB;
+	if (!match(db, /^\/[A-Za-z0-9._\/-]+$/) || index(db, '..') >= 0)
+		db = DEF_DB;
+	let save = +s.save_minutes;
+	if (!(save >= 1 && save <= 1440))
+		save = 60;
+	let months = +s.keep_months;
+	if (!(months >= 1 && months <= 120))
+		months = 13;
+	let host = c.get('ndpid', 'distributor', 'tcp_address') || '127.0.0.1';
+	if (!match(host, RE_IP))
+		host = '127.0.0.1';
+	let port = +(c.get('ndpid', 'distributor', 'tcp_port') || 7000);
+	if (!(port >= 1 && port <= 65535))
+		port = 7000;
+	return {
+		enabled: s.enabled == '1', db, save, months, host, port,
+		mail: s.mail in [ 'daily', 'weekly', 'monthly' ] ? s.mail : 'none',
+		mailto: c.get('mail', 'default', 'to'),
+		sysname: c.get_first('system', 'system', 'hostname') || 'OpenMPTCProuter'
+	};
+}
+
+function ymd(t) {
+	let l = localtime(t);
+	return sprintf('%04d%02d%02d', l.year, l.mon, l.mday);
+}
+
+// noon: a day is 86400 s away from the next one, whatever DST does
+function day_ts(d) {
+	return timelocal({ year: +substr(d, 0, 4), mon: +substr(d, 4, 2), mday: +substr(d, 6, 2), hour: 12, min: 0, sec: 0 });
+}
+
+function valid_date(d) {
+	return type(d) == 'string' && match(d, /^[0-9]{8}$/) && ymd(day_ts(d)) == d;
+}
+
+function readjson(path) {
+	let s = fs.readfile(path);
+	if (!s)
+		return null;
+	try {
+		let o = json(s);
+		return type(o) == 'object' ? o : null;
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+function mkdirp(path) {
+	let p = '';
+	for (let part in split(path, '/')) {
+		if (!length(part))
+			continue;
+		p += '/' + part;
+		if (!fs.stat(p))
+			fs.mkdir(p, 0o755);
+	}
+}
+
+function writejson(path, o) {
+	// per command: the collector and a save can write the same day at once
+	let tmp = `${path}.${ARGV[0]}.tmp`;
+	if (fs.writefile(tmp, sprintf('%J', o)) == null)
+		return false;
+	return fs.rename(tmp, path);
+}
+
+// the day file: the live one (newer) or the saved one
+function load_day(c, d) {
+	return readjson(`${LIVE_DIR}/${d}.json`) || readjson(`${c.db}/${d}.json`);
+}
+
+// --- collector -------------------------------------------------------------
+
+let neigh = {}, mine = {}, neigh_ts = 0;
+
+function refresh_neigh(now) {
+	let n = {}, l = {}, f, line, m;
+	f = fs.open('/proc/net/arp');
+	if (f) {
+		f.read('line');
+		while (length(line = f.read('line'))) {
+			let w = split(trim(line), /\s+/);
+			if (length(w) >= 4 && w[3] != '00:00:00:00:00:00' && match(w[3], RE_MAC))
+				n[w[0]] = w[3];
+		}
+		f.close();
+	}
+	f = fs.popen('ip -6 neigh show 2>/dev/null');
+	if (f) {
+		while (length(line = f.read('line')))
+			if ((m = match(line, /^([0-9a-fA-F:]+) .* lladdr ([0-9a-f:]{17})/)) && match(m[2], RE_MAC))
+				n[lc(m[1])] = m[2];
+		f.close();
+	}
+	f = fs.popen('ip -o addr show 2>/dev/null');
+	if (f) {
+		while (length(line = f.read('line')))
+			if ((m = match(line, /inet6? ([0-9a-fA-F.:]+)\//)))
+				l[lc(m[1])] = 1;
+		f.close();
+	}
+	neigh = n;
+	mine = l;
+	neigh_ts = now;
+}
+
+// [key, ip, side] of the LAN device of a flow, null for the router's own
+// flows and when neither side is a neighbour
+function device_of(ev, now) {
+	let s = lc('' + ev.src_ip), d = lc('' + ev.dst_ip);
+	if (mine[s] || mine[d])
+		return null;
+	if (!neigh[s] && !neigh[d] && now - neigh_ts >= 10)
+		refresh_neigh(now);
+	if (neigh[s])
+		return [ neigh[s], s, 's' ];
+	if (neigh[d])
+		return [ neigh[d], d, 'd' ];
+	return null;
+}
+
+let day, ndev = 0, flows = {}, nflows = 0;
+
+function new_day(c, d) {
+	day = load_day(c, d) || {};
+	day.date = d;
+	if (type(day.devices) != 'object')
+		day.devices = {};
+	if (type(day.cats) != 'object')
+		day.cats = {};
+	ndev = length(day.devices);
+}
+
+function add(fl, tx, rx, now) {
+	let d = day.devices[fl.dev];
+	if (!d) {
+		if (ndev >= MAX_DEVICES)
+			return;
+		d = day.devices[fl.dev] = { rx: 0, tx: 0, apps: {}, hosts: {} };
+		ndev++;
+	}
+	d.ip = fl.ip;
+	d.rx += rx;
+	d.tx += tx;
+	let app = fl.app;
+	if (!d.apps[app] && length(d.apps) >= MAX_APPS)
+		app = 'Other';
+	let a = d.apps[app] ??= [ 0, 0 ];
+	a[0] += rx;
+	a[1] += tx;
+	if (fl.cat)
+		day.cats[fl.app] = fl.cat;
+	if (fl.host) {
+		let h = d.hosts[fl.host];
+		// full: the smallest one makes room for a bigger one, so the top stays
+		if (!h && length(d.hosts) >= MAX_HOSTS) {
+			let min = null;
+			for (let k, v in d.hosts)
+				if (min == null || v[0] < d.hosts[min][0])
+					min = k;
+			if (rx + tx > d.hosts[min][0])
+				delete d.hosts[min];
+		}
+		if (!h && length(d.hosts) < MAX_HOSTS)
+			h = d.hosts[fl.host] = [ 0, 0, 0 ];
+		if (h) {
+			h[0] += rx + tx;
+			if (fl.hday != day.date) {
+				h[1]++;
+				fl.hday = day.date;
+			}
+			h[2] = now;
+		}
+	}
+}
+
+function on_event(ev, now) {
+	let name = ev.flow_event_name;
+	if (!EVENTS[name])
+		return;
+	let st = ev.flow_src_tot_l4_payload_len, dt = ev.flow_dst_tot_l4_payload_len;
+	if (type(st) != 'int' || type(dt) != 'int' || st < 0 || dt < 0)
+		return;
+	let fin = (name == 'end' || name == 'idle');
+	let key = `${ev.source}/${ev.thread_id}/${ev.flow_id}`;
+	let fl = flows[key];
+	// nDPId starts its flow ids over when it restarts: a new flow is new
+	if (fl && name == 'new')
+		fl = flows[key] = { s: 0, d: 0 };
+	else if (!fl) {
+		if (nflows >= MAX_FLOWS && !fin)
+			return;
+		fl = { s: 0, d: 0 };
+		if (!fin) {
+			flows[key] = fl;
+			nflows++;
+		}
+	}
+	fl.t = now;
+	let ndpi = ev.ndpi;
+	if (type(ndpi) == 'object' && type(ndpi.proto) == 'string' && length(ndpi.proto)) {
+		let p = split(ndpi.proto, '.');
+		let app = replace(p[length(p) - 1], /[^A-Za-z0-9_+ -]/g, '');
+		if (length(app))
+			fl.app = substr(app, 0, 40);
+		if (type(ndpi.category) == 'string')
+			fl.cat = substr(replace(ndpi.category, /[^A-Za-z0-9_ -]/g, ''), 0, 40);
+		let h = type(ndpi.hostname) == 'string' ? lc(ndpi.hostname) : '';
+		if (!NO_HOST[p[0]] && match(h, /^[a-z0-9_][a-z0-9_.-]{0,252}$/) && index(h, '.') > 0)
+			fl.host = h;
+	}
+	if (name == 'not-detected' && !fl.app)
+		fl.app = 'Unknown';
+	// the bytes wait for the application, unless the flow is over
+	if (!fl.app && !fin)
+		return;
+	fl.app ??= 'Unknown';
+	if (fl.dev == null) {
+		// null again when not found: the next event looks again, the
+		// neighbours are read again at most every 10 s
+		let dv = device_of(ev, now);
+		fl.dev = dv ? dv[0] : null;
+		if (dv) {
+			fl.ip = dv[1];
+			fl.side = dv[2];
+		}
+	}
+	let ds = st - fl.s, dd = dt - fl.d;
+	// a lower total: nDPId restarted and reused the id
+	if (ds < 0 || dd < 0) {
+		ds = st;
+		dd = dt;
+	}
+	fl.s = st;
+	fl.d = dt;
+	if (fin && flows[key]) {
+		delete flows[key];
+		nflows--;
+	}
+	if (!fl.dev || ds + dd == 0)
+		return;
+	// add(tx, rx): what the device sent is the total of its side
+	if (fl.side == 's')
+		add(fl, ds, dd, now);
+	else
+		add(fl, dd, ds, now);
+}
+
+function reap(now) {
+	for (let k, fl in flows)
+		if (now - fl.t > FLOW_TTL) {
+			delete flows[k];
+			nflows--;
+		}
+}
+
+// the flows with the day: a restart goes on from what both had counted
+function save_live() {
+	mkdirp(LIVE_DIR);
+	writejson(`${LIVE_DIR}/${day.date}.json`, day);
+	writejson(`${LIVE_DIR}/flows.json`, flows);
+}
+
+function save_db(c) {
+	mkdirp(c.db);
+	writejson(`${c.db}/${day.date}.json`, day);
+}
+
+function collect(path) {
+	let c = conf();
+	let input = path ? fs.open(path) : fs.popen(`exec nc ${c.host} ${c.port} 2>/dev/null`);
+	if (!input) {
+		warn('omr-reports: no event source\n');
+		exit(1);
+	}
+	let now = time(), last_write = now, last_save = now, line;
+	new_day(c, ymd(now));
+	// nDPId sends a TCP flow's bytes mostly at its end: starting from 0
+	// would count again what the day has of it, starting from its total
+	// would lose what the day has not
+	flows = readjson(`${LIVE_DIR}/flows.json`) || {};
+	nflows = length(flows);
+	refresh_neigh(now);
+	while (length(line = input.read('line'))) {
+		now = time();
+		// "<5 digits length>{json}"; packet and daemon events are skipped
+		// before parsing them
+		if (substr(line, 5, 1) == '{' && index(line, '"flow_event_name"') > 0) {
+			let ev = null;
+			try { ev = json(substr(line, 5)); } catch (e) { }
+			if (type(ev) == 'object') {
+				let d = ymd(now);
+				if (d != day.date) {
+					save_live();
+					save_db(c);
+					fs.unlink(`${LIVE_DIR}/${day.date}.json`);
+					new_day(c, d);
+				}
+				on_event(ev, now);
+			}
+		}
+		if (now - neigh_ts >= 60)
+			refresh_neigh(now);
+		if (now - last_write >= 60 || path) {
+			reap(now);
+			save_live();
+			last_write = now;
+		}
+		if (now - last_save >= c.save * 60) {
+			save_db(c);
+			last_save = now;
+		}
+	}
+	input.close();
+	save_live();
+	if (path)
+		save_db(c);
+}
+
+// --- storage ----------------------------------------------------------------
+
+// save: the live files to db_dir; the ones of past days are done with
+function save(c) {
+	let today = ymd(time());
+	mkdirp(c.db);
+	for (let f in fs.lsdir(LIVE_DIR) || []) {
+		let m = match(f, /^([0-9]{8})\.json$/);
+		if (!m)
+			continue;
+		let d = readjson(`${LIVE_DIR}/${f}`);
+		if (d)
+			writejson(`${c.db}/${f}`, d);
+		if (m[1] != today)
+			fs.unlink(`${LIVE_DIR}/${f}`);
+	}
+}
+
+function merge_into(acc, d, hosts) {
+	for (let k, v in d.devices || {}) {
+		if (type(v) != 'object')
+			continue;
+		let a = acc.devices[k] ??= { rx: 0, tx: 0, apps: {}, hosts: {} };
+		if (v.ip)
+			a.ip = v.ip;
+		a.rx += +v.rx || 0;
+		a.tx += +v.tx || 0;
+		for (let app, t in v.apps || {}) {
+			let x = a.apps[app] ??= [ 0, 0 ];
+			x[0] += +t[0] || 0;
+			x[1] += +t[1] || 0;
+		}
+		if (hosts)
+			for (let h, t in v.hosts || {}) {
+				let x = a.hosts[h] ??= [ 0, 0, 0 ];
+				x[0] += +t[0] || 0;
+				x[1] += +t[1] || 0;
+				if (+t[2] > x[2])
+					x[2] = +t[2];
+			}
+	}
+	for (let app, cat in d.cats || {})
+		acc.cats[app] = cat;
+}
+
+function totals(d, device) {
+	let rx = 0, tx = 0;
+	for (let k, v in d.devices || {}) {
+		if (device && k != device)
+			continue;
+		rx += +v.rx || 0;
+		tx += +v.tx || 0;
+	}
+	return [ rx, tx ];
+}
+
+// the top DAY_HOSTS websites of each device, true when some were removed
+function trim_hosts(d) {
+	let cut = false;
+	for (let k, v in d.devices || {}) {
+		if (type(v?.hosts) != 'object' || length(v.hosts) <= DAY_HOSTS)
+			continue;
+		let h = {};
+		for (let n in slice(sort(keys(v.hosts), (a, b) => (+v.hosts[b][0] || 0) - (+v.hosts[a][0] || 0)), 0, DAY_HOSTS))
+			h[n] = v.hosts[n];
+		v.hosts = h;
+		cut = true;
+	}
+	return cut;
+}
+
+// cron: days older than HOST_DAYS into their month, old months removed,
+// past days down to their top websites
+function compact(c) {
+	let today = ymd(time());
+	let cutoff = ymd(time() - HOST_DAYS * 86400);
+	let l = localtime(time());
+	let keep = l.year * 12 + l.mon - 1 - c.months;
+	for (let f in sort(fs.lsdir(c.db) || [])) {
+		let m = match(f, /^([0-9]{8})\.json$/);
+		if (m && m[1] < cutoff) {
+			let d = readjson(`${c.db}/${f}`);
+			let mp = `${c.db}/${substr(m[1], 0, 6)}.json`;
+			let mo = readjson(mp) || { devices: {}, cats: {}, daily: {} };
+			mo.daily ??= {};
+			// once, even when removing the day failed last time
+			if (d && !mo.daily[m[1]]) {
+				merge_into(mo, d, false);
+				mo.daily[m[1]] = totals(d);
+				if (!writejson(mp, mo))
+					continue;
+			}
+			fs.unlink(`${c.db}/${f}`);
+			continue;
+		}
+		if (m && m[1] < today) {
+			let d = readjson(`${c.db}/${f}`);
+			if (d && trim_hosts(d))
+				writejson(`${c.db}/${f}`, d);
+			continue;
+		}
+		m = match(f, /^([0-9]{4})([0-9]{2})\.json$/);
+		if (m && +m[1] * 12 + +m[2] - 1 <= keep)
+			fs.unlink(`${c.db}/${f}`);
+	}
+}
+
+// --- reports ----------------------------------------------------------------
+
+function sorted(o, f) {
+	let r = [];
+	for (let k, v in o)
+		push(r, f(k, v));
+	return sort(r, (a, b) => (b.rx + b.tx) - (a.rx + a.tx));
+}
+
+function report(c, period, date, device) {
+	if (!(period in [ 'day', 'week', 'month', 'year' ]))
+		return { error: 'invalid period' };
+	if (date && !valid_date(date))
+		return { error: 'invalid date' };
+	if (device && !match(device, RE_MAC))
+		return { error: 'invalid device' };
+	date ??= ymd(time());
+	let acc = { devices: {}, cats: {} }, series = [], partial = false, packed = [ 0, 0 ];
+	let host_from = ymd(time() - HOST_DAYS * 86400);
+	let t = day_ts(date), from, to = date;
+
+	let one_day = (d) => {
+		let f = load_day(c, d);
+		if (f) {
+			merge_into(acc, f, d >= host_from);
+			return totals(f, device);
+		}
+		let mo = readjson(`${c.db}/${substr(d, 0, 6)}.json`);
+		let x = mo?.daily?.[d];
+		if (!x)
+			return [ 0, 0 ];
+		// compacted: LAN totals only, not merged into acc
+		partial = true;
+		if (device)
+			return [ 0, 0 ];
+		packed[0] += +x[0] || 0;
+		packed[1] += +x[1] || 0;
+		return x;
+	};
+
+	if (period == 'day' || period == 'week') {
+		let n = period == 'day' ? 1 : 7;
+		for (let i = n - 1; i >= 0; i--) {
+			let d = ymd(t - i * 86400);
+			from ??= d;
+			let x = one_day(d);
+			push(series, { label: d, rx: x[0], tx: x[1] });
+		}
+	}
+	else if (period == 'month') {
+		let ym = substr(date, 0, 6);
+		from = ym + '01';
+		let mo = readjson(`${c.db}/${ym}.json`);
+		if (mo)
+			merge_into(acc, mo, false);
+		for (let i = 1; i <= 31; i++) {
+			let d = sprintf('%s%02d', ym, i);
+			if (!valid_date(d))
+				break;
+			to = d;
+			let x = mo?.daily?.[d];
+			// a compacted day has the LAN totals only
+			if (x && device)
+				x = [ 0, 0 ];
+			if (!x) {
+				let f = load_day(c, d);
+				if (f) {
+					merge_into(acc, f, d >= host_from);
+					x = totals(f, device);
+				}
+			}
+			x ??= [ 0, 0 ];
+			push(series, { label: d, rx: x[0], tx: x[1] });
+		}
+	}
+	else {
+		let y = substr(date, 0, 4);
+		from = y + '0101';
+		to = y + '1231';
+		for (let mn = 1; mn <= 12; mn++) {
+			let ym = sprintf('%s%02d', y, mn);
+			let rx = 0, tx = 0, mo = readjson(`${c.db}/${ym}.json`);
+			if (mo) {
+				merge_into(acc, mo, false);
+				let x = totals(mo, device);
+				rx += x[0];
+				tx += x[1];
+			}
+			for (let i = 1; i <= 31; i++) {
+				let d = sprintf('%s%02d', ym, i);
+				if (!valid_date(d))
+					break;
+				if (mo?.daily?.[d])
+					continue;
+				let f = load_day(c, d);
+				if (f) {
+					merge_into(acc, f, d >= host_from);
+					let x = totals(f, device);
+					rx += x[0];
+					tx += x[1];
+				}
+			}
+			push(series, { label: ym, rx, tx });
+		}
+	}
+
+	let devs = device ? { [device]: acc.devices[device] || { rx: 0, tx: 0, apps: {}, hosts: {} } } : acc.devices;
+	let apps = {}, hosts = {}, total = device ? [ 0, 0 ] : packed;
+	for (let k, v in devs) {
+		total[0] += v.rx;
+		total[1] += v.tx;
+		for (let a, x in v.apps) {
+			let y = apps[a] ??= [ 0, 0 ];
+			y[0] += x[0];
+			y[1] += x[1];
+		}
+		for (let h, x in v.hosts) {
+			let y = hosts[h] ??= [ 0, 0, 0, 0 ];
+			y[0] += x[0];
+			y[1] += x[1];
+			if (x[2] > y[2])
+				y[2] = x[2];
+			y[3]++;
+		}
+	}
+	let cats = {};
+	for (let a, x in apps) {
+		let y = cats[acc.cats[a] || 'Unknown'] ??= [ 0, 0 ];
+		y[0] += x[0];
+		y[1] += x[1];
+	}
+	let hl = [];
+	for (let h, x in hosts)
+		push(hl, { host: h, bytes: x[0], flows: x[1], last: x[2], devices: x[3] });
+	hl = sort(hl, (a, b) => b.bytes - a.bytes);
+
+	return {
+		period, from, to, device: device || '', partial,
+		host_from,
+		total: { rx: total[0], tx: total[1] },
+		devices: sorted(acc.devices, (k, v) => ({ id: k, ip: v.ip || '', rx: v.rx, tx: v.tx })),
+		apps: slice(sorted(apps, (k, v) => ({ app: k, category: acc.cats[k] || 'Unknown', rx: v[0], tx: v[1] })), 0, 100),
+		categories: sorted(cats, (k, v) => ({ category: k, rx: v[0], tx: v[1] })),
+		hosts: slice(hl, 0, 200),
+		series
+	};
+}
+
+function status(c) {
+	let running = false;
+	try {
+		let u = require('ubus').connect();
+		let s = u.call('service', 'list', { name: 'omr-reports' });
+		for (let n, i in s?.['omr-reports']?.instances || {})
+			if (i.running)
+				running = true;
+		u.disconnect();
+	}
+	catch (e) { }
+	let pid = (n) => {
+		let p = fs.popen(`pidof ${n}`);
+		let r = p ? trim(p.read('all') || '') : '';
+		p?.close();
+		return length(r) > 0;
+	};
+	let days = [], size = 0;
+	for (let f in fs.lsdir(c.db) || []) {
+		let m = match(f, /^([0-9]{6,8})\.json$/);
+		if (m) {
+			push(days, m[1]);
+			size += fs.stat(`${c.db}/${f}`)?.size || 0;
+		}
+	}
+	days = sort(days);
+	return {
+		enabled: c.enabled, running, ndpid: pid('ndpid'), ndpisrvd: pid('ndpisrvd'),
+		db_dir: c.db, size, oldest: days[0] || '', newest: days[length(days) - 1] || '',
+		today: ymd(time())
+	};
+}
+
+// --- mail summary ----------------------------------------------------------
+
+function names() {
+	let n = {}, c = cursor(), line;
+	c.foreach('dhcp', 'host', (s) => {
+		let macs = type(s.mac) == 'array' ? s.mac : split(s.mac || '', /\s+/);
+		for (let m in macs)
+			if (s.name)
+				n[lc(m)] = s.name;
+	});
+	let f = fs.open(c.get_first('dhcp', 'dnsmasq', 'leasefile') || '/tmp/dhcp.leases');
+	if (f) {
+		while (length(line = f.read('line'))) {
+			let w = split(trim(line), ' ');
+			if (length(w) >= 4 && w[3] != '*' && !n[lc(w[1])])
+				n[lc(w[1])] = w[3];
+		}
+		f.close();
+	}
+	return n;
+}
+
+function human(b) {
+	let u = [ 'B', 'KB', 'MB', 'GB', 'TB' ], i = 0;
+	while (b >= 1024 && i < 4) {
+		b /= 1024;
+		i++;
+	}
+	return sprintf(i ? '%.1f %s' : '%d %s', b, u[i]);
+}
+
+function mail(c, period, date) {
+	let to = trim(c.mailto || '');
+	if (!match(to, /^[A-Za-z0-9._%+=-]+@[A-Za-z0-9.-]+$/))
+		return;
+	let r = report(c, period, date, null);
+	let n = names(), sys = replace(c.sysname, /[^A-Za-z0-9._-]/g, '');
+	let txt = sprintf('Subject: %s: %s traffic report %s - %s\n\n', sys, period, r.from, r.to);
+	txt += sprintf('Total: %s received, %s sent\n\nDevices:\n', human(r.total.rx), human(r.total.tx));
+	for (let d in slice(r.devices, 0, 15))
+		txt += sprintf('  %-32s %10s down %10s up\n', replace(n[d.id] || d.id, /[^A-Za-z0-9._:-]/g, ''), human(d.rx), human(d.tx));
+	txt += '\nApplications:\n';
+	for (let a in slice(r.apps, 0, 15))
+		txt += sprintf('  %-32s %10s\n', a.app, human(a.rx + a.tx));
+	let p = fs.popen(`sendmail '${to}'`, 'w');
+	if (p) {
+		p.write(txt);
+		p.close();
+	}
+}
+
+function cron(c) {
+	save(c);
+	compact(c);
+	let y = time() - 86400, l = localtime(time());
+	if (c.mail == 'daily' || (c.mail == 'weekly' && l.wday == 1))
+		mail(c, c.mail == 'daily' ? 'day' : 'week', ymd(y));
+	else if (c.mail == 'monthly' && l.mday == 1)
+		mail(c, 'month', ymd(y));
+}
+
+// --- main --------------------------------------------------------------------
+
+let cmd = ARGV[0];
+if (cmd == 'collect')
+	collect(ARGV[1]);
+else if (cmd == 'save')
+	save(conf());
+else if (cmd == 'cron')
+	cron(conf());
+else if (cmd == 'report')
+	print(sprintf('%J\n', report(conf(), ARGV[1], ARGV[2], ARGV[3])));
+else if (cmd == 'rpc' && ARGV[1] == 'list')
+	print('{ "get_report": { "period": "str", "date": "str", "device": "str" }, "status": {} }\n');
+else if (cmd == 'rpc' && ARGV[1] == 'call') {
+	let a = {};
+	try { a = json(fs.stdin.read('all') || '{}'); } catch (e) { }
+	if (type(a) != 'object')
+		a = {};
+	let s = (v) => (type(v) == 'string' && length(v)) ? v : null;
+	if (ARGV[2] == 'get_report')
+		print(sprintf('%J\n', report(conf(), s(a.period) || 'day', s(a.date), s(a.device))));
+	else if (ARGV[2] == 'status')
+		print(sprintf('%J\n', status(conf())));
+	else
+		print('{ "error": "unknown method" }\n');
+}
+else {
+	warn('usage: omr-reports collect [file] | save | cron | report <day|week|month|year> [YYYYMMDD] [device]\n');
+	exit(1);
+}
