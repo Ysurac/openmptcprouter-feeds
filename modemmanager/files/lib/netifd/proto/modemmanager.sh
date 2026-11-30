@@ -564,6 +564,8 @@ modemmanager_set_plmn() {
 		--3gpp-register-in-operator="${plmn}" || {
 		if [ -n "${force_connection}" ] && [ "${force_connection}" -eq 1 ]; then
 			echo "3GPP operator registration failed -> attempting restart"
+				# netifd restarts at once: give the modem time between tries
+				sleep 10
 				proto_notify_error "${interface}" MM_INTERFACE_RESTART
 			else
 				proto_notify_error "${interface}" MM_3GPP_OPERATOR_REGISTRATION_FAILED
@@ -745,6 +747,9 @@ proto_modemmanager_setup() {
 	mmcli --modem="${device}" --timeout 120 --simple-connect="${connectargs}" || {
 		if [ -n "${force_connection}" ] && [ "${force_connection}" -eq 1 ]; then
 			echo "Connection failed -> attempting restart"
+			# netifd restarts at once: without a pause a modem answering
+			# "Busy" is disabled and enabled again every ~3 s
+			sleep 10
 			proto_notify_error "${interface}" MM_INTERFACE_RESTART
 		else
 			proto_notify_error "${interface}" MM_CONNECT_FAILED
