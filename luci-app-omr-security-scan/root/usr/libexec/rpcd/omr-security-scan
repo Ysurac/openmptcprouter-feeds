@@ -1,0 +1,384 @@
+#!/bin/sh
+# rpcd plugin of luci-app-omr-security-scan: a read-only assessment of the
+# router's own settings. It changes nothing.
+#
+# Method:
+#   scan - { "checks": [ { "id", "status", "detail" } ] }, status ok, info,
+#          warning or risk. The titles and the advice are in the LuCI view,
+#          where they are translated: detail is data (names, ports).
+#
+# A "WAN zone" is a firewall zone that masquerades, or the one named wan:
+# OMR's wan zone and its vpn zone, whose ports the VPS opens to the
+# internet (openmptcprouter-vps pushes the vpn-zone forwards and rules).
+#
+# OMR_SCAN_ROOT prefixes the files read, for the workstation tests.
+
+. /lib/functions.sh
+
+R="${OMR_SCAN_ROOT:-}"
+OUT=""
+
+# _check <id> <status> <detail>
+_check() {
+	local d
+	d="$(printf '%s' "$3" | tr '\t\n\r' '   ' | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g')"
+	OUT="${OUT:+$OUT,}{\"id\":\"$1\",\"status\":\"$2\",\"detail\":\"$d\"}"
+}
+
+# _append <variable> <text>: add to a "; " separated list
+_append() {
+	eval "$1=\"\${$1:+\${$1}; }\$2\""
+}
+
+_in_list() { # <word> <list>
+	[ -n "$1" ] || return 1
+	case " $2 " in *" $1 "*) return 0 ;; esac
+	return 1
+}
+
+_upper() {
+	echo "$1" | tr 'a-z' 'A-Z'
+}
+
+# _port_in <port> <dest_port of a rule>: does the rule cover the port
+_port_in() {
+	local p lo hi neg
+	[ -z "$2" ] && return 0
+	for p in $2; do
+		neg=0
+		case "$p" in '!'*) neg=1; p="${p#!}" ;; esac
+		lo="${p%%[-:]*}"
+		hi="${p##*[-:]}"
+		case "$lo$hi" in ""|*[!0-9]*) continue ;; esac
+		if [ "$1" -ge "$lo" ] && [ "$1" -le "$hi" ]; then
+			[ "$neg" = 0 ] && return 0
+		else
+			[ "$neg" = 1 ] && return 0
+		fi
+	done
+	return 1
+}
+
+_has_tcp() {
+	local p
+	for p in $1; do
+		case "$p" in tcp|TCP|6|all|any|tcpudp|"*") return 0 ;; esac
+	done
+	return 1
+}
+
+# _wan_open <tcp port>: echo why the port is open on the input of a WAN zone
+_wan_open() {
+	local z proto ports name
+	for z in $OPEN_ZONES; do
+		echo "zone $z input ACCEPT"
+		return 0
+	done
+	while IFS='|' read -r proto ports name; do
+		[ -n "$name" ] || continue
+		_has_tcp "$proto" && _port_in "$1" "$ports" && {
+			echo "rule $name"
+			return 0
+		}
+	done <<EOF
+$RULES
+EOF
+	return 1
+}
+
+_scan() {
+# 1. root password
+ROOT_PW_EMPTY=0
+pw="$(awk -F: '$1 == "root" { print "x" $2; exit }' "$R/etc/shadow" 2>/dev/null)"
+case "$pw" in
+	"") _check root_password warning "no root entry in /etc/shadow" ;;
+	x) ROOT_PW_EMPTY=1; _check root_password risk "" ;;
+	*) _check root_password ok "" ;;
+esac
+
+# Firewall: WAN zones, what their input accepts, port forwards
+DEF_INPUT="" WAN_ZONES="" WAN_NETS="" OPEN_ZONES="" FWD_ZONES="" RULES="" FWD_LIST="" DMZ_LIST=""
+_defaults() {
+	config_get DEF_INPUT "$1" input REJECT
+}
+_zone() {
+	local name masq input forward network
+	config_get name "$1" name
+	config_get_bool masq "$1" masq 0
+	[ "$masq" = 1 ] || [ "$name" = wan ] || return
+	config_get input "$1" input "$DEF_INPUT"
+	config_get forward "$1" forward
+	config_get network "$1" network
+	WAN_ZONES="$WAN_ZONES $name"
+	WAN_NETS="$WAN_NETS $network"
+	[ "$(_upper "$input")" = ACCEPT ] && _append OPEN_ZONES "$name"
+	# forward is the policy between the zone's own networks; OMR's vpn zone
+	# forwards between its tunnels on purpose
+	[ "$(_upper "$forward")" = ACCEPT ] && [ "$name" != vpn ] && _append FWD_ZONES "$name"
+}
+_rule() {
+	local enabled target src dest proto ports name
+	config_get_bool enabled "$1" enabled 1
+	config_get target "$1" target
+	config_get src "$1" src
+	config_get dest "$1" dest
+	[ "$enabled" = 1 ] && [ "$(_upper "$target")" = ACCEPT ] && [ -z "$dest" ] || return
+	_in_list "$src" "$WAN_ZONES" || [ "$src" = "*" ] || return
+	config_get proto "$1" proto "tcp udp"
+	config_get ports "$1" dest_port
+	config_get name "$1" name "$1"
+	RULES="$RULES$proto|$ports|$name
+"
+}
+_redirect() {
+	local enabled target src name proto sport dip dport dmz lo hi
+	config_get_bool enabled "$1" enabled 1
+	config_get target "$1" target DNAT
+	config_get src "$1" src
+	[ "$enabled" = 1 ] && [ "$(_upper "$target")" = DNAT ] && _in_list "$src" "$WAN_ZONES" || return
+	config_get name "$1" name "$1"
+	config_get proto "$1" proto "tcp udp"
+	config_get sport "$1" src_dport
+	config_get dip "$1" dest_ip
+	config_get dport "$1" dest_port
+	config_get_bool dmz "$1" dmz 0
+	_append FWD_LIST "$name: $proto ${sport:-*} -> ${dip:-router}:${dport:-${sport:-*}}"
+	lo="${sport%%[-:]*}"
+	hi="${sport##*[-:]}"
+	case "$lo$hi" in ""|*[!0-9]*) lo=0; hi=0 ;; esac
+	# DMZ-like: OMR's dmz option, no port at all, or 10000 ports and more
+	if [ "$dmz" = 1 ] || { [ -z "$sport" ] && [ -z "$dport" ]; } || [ $((hi - lo)) -ge 9999 ]; then
+		_append DMZ_LIST "$name"
+	fi
+}
+config_load firewall
+config_foreach _defaults defaults
+config_foreach _zone zone
+config_foreach _rule rule
+config_foreach _redirect redirect
+
+# 2. SSH (dropbear)
+SSH_WAN="" SSH_BLANK=""
+_dropbear() {
+	local enable port iface i bound why pwauth rootpw rootlogin
+	config_get_bool enable "$1" enable 1
+	[ "$enable" = 1 ] || return
+	config_get port "$1" Port 22
+	config_get iface "$1" DirectInterface
+	[ -n "$iface" ] || config_get iface "$1" Interface
+	# bound to networks that are all outside the WAN zones
+	bound=0
+	[ -n "$iface" ] && bound=1
+	for i in $iface; do
+		_in_list "$i" "$WAN_NETS" && bound=0
+	done
+	if [ "$bound" = 0 ]; then
+		why="$(_wan_open "$port")" && _append SSH_WAN "port $port: $why"
+	fi
+	# OpenWrt's dropbear lets root in without a password when it has none
+	# (600-allow-blank-root-password.patch), unless -s, -g or -w
+	config_get_bool pwauth "$1" PasswordAuth 1
+	config_get_bool rootpw "$1" RootPasswordAuth 1
+	config_get_bool rootlogin "$1" RootLogin 1
+	[ "$pwauth" = 1 ] && [ "$rootpw" = 1 ] && [ "$rootlogin" = 1 ] && _append SSH_BLANK "port $port"
+}
+config_load dropbear
+config_foreach _dropbear dropbear
+if [ -n "$SSH_WAN" ]; then _check ssh_wan risk "$SSH_WAN"; else _check ssh_wan ok ""; fi
+if [ "$ROOT_PW_EMPTY" = 1 ] && [ -n "$SSH_BLANK" ]; then
+	_check ssh_blank_root risk "$SSH_BLANK"
+else
+	_check ssh_blank_root ok ""
+fi
+
+# 3. LuCI (uhttpd): OMR ships uhttpd, not nginx
+LUCI_PORTS=""
+_listen() { # host:port, [v6]:port or port
+	local host="${1%:*}" port="${1##*:}"
+	[ "$host" = "$1" ] && host=""
+	case "$port" in ""|*[!0-9]*) return ;; esac
+	# shortcut: an address of its own counts as off the WAN, though it could be a WAN address
+	case "$host" in ""|0.0.0.0|"[::]"|"*") ;; *) return ;; esac
+	_in_list "$port" "$LUCI_PORTS" || LUCI_PORTS="$LUCI_PORTS $port"
+}
+config_load uhttpd
+config_get type main TYPE
+if [ -z "$type" ]; then
+	_check luci_wan info "uhttpd main not found"
+	_check luci_https info "uhttpd main not found"
+else
+	config_list_foreach main listen_http _listen
+	config_list_foreach main listen_https _listen
+	LUCI_WAN=""
+	for port in $LUCI_PORTS; do
+		why="$(_wan_open "$port")" && _append LUCI_WAN "port $port: $why"
+	done
+	if [ -n "$LUCI_WAN" ]; then _check luci_wan risk "$LUCI_WAN"; else _check luci_wan ok ""; fi
+	config_get https main listen_https
+	config_get_bool redirect main redirect_https 0
+	if [ -z "$https" ]; then
+		_check luci_https warning "no listen_https"
+	elif [ "$redirect" = 0 ]; then
+		_check luci_https warning "redirect_https=0"
+	else
+		_check luci_https ok ""
+	fi
+fi
+
+# 4. WAN zone policies
+if [ -n "$OPEN_ZONES" ]; then
+	_check wan_zone_policy risk "input ACCEPT: $OPEN_ZONES${FWD_ZONES:+, forward ACCEPT: $FWD_ZONES}"
+elif [ -n "$FWD_ZONES" ]; then
+	_check wan_zone_policy warning "forward ACCEPT: $FWD_ZONES"
+else
+	_check wan_zone_policy ok "${WAN_ZONES# }"
+fi
+
+# 5. Wi-Fi
+WIFI_RISK="" WIFI_WARN=""
+_wifi() {
+	local disabled device rdis mode ssid enc wps label
+	config_get_bool disabled "$1" disabled 0
+	[ "$disabled" = 1 ] && return
+	config_get device "$1" device
+	# a section name, checked before config_get puts it in an eval
+	case "$device" in
+		""|*[!A-Za-z0-9_]*) ;;
+		*)
+			config_get_bool rdis "$device" disabled 0
+			[ "$rdis" = 1 ] && return
+			;;
+	esac
+	config_get mode "$1" mode ap
+	case "$mode" in ap|mesh|adhoc) ;; *) return ;; esac
+	config_get ssid "$1" ssid
+	[ -n "$ssid" ] || config_get ssid "$1" mesh_id "$1"
+	config_get enc "$1" encryption none
+	case "$enc" in
+		none|wep*) _append WIFI_RISK "$ssid ($enc)" ;;
+		psk|psk+*|psk-mixed*|wpa|wpa+*|wpa-mixed*|*tkip*) _append WIFI_WARN "$ssid ($enc)" ;;
+	esac
+	config_get_bool wps "$1" wps_pushbutton 0
+	config_get_bool label "$1" wps_label 0
+	[ "$wps" = 1 ] || [ "$label" = 1 ] && _append WIFI_WARN "$ssid (WPS)"
+}
+config_load wireless
+config_foreach _wifi wifi-iface
+if [ -n "$WIFI_RISK" ]; then
+	_check wifi risk "$WIFI_RISK${WIFI_WARN:+; $WIFI_WARN}"
+elif [ -n "$WIFI_WARN" ]; then
+	_check wifi warning "$WIFI_WARN"
+else
+	_check wifi ok ""
+fi
+
+# 6. UPnP (miniupnpd)
+UPNP_ACL=""
+_perm() {
+	local action opt v lo comment
+	config_get action "$1" action
+	[ "$action" = allow ] || return
+	config_get comment "$1" comment "$1"
+	for opt in ext_ports int_ports; do
+		config_get v "$1" "$opt"
+		lo="${v%%-*}"
+		case "$lo" in ""|*[!0-9]*) continue ;; esac
+		[ "$lo" -lt 1024 ] && _append UPNP_ACL "$comment: $opt $v"
+	done
+}
+if [ -x "$R/etc/init.d/miniupnpd" ]; then
+	config_load upnpd
+	config_get_bool enabled config enabled 1
+	config_get_bool secure config secure_mode 1
+	config_foreach _perm perm_rule
+	if [ "$enabled" = 0 ]; then
+		_check upnp ok "disabled"
+	elif [ "$secure" = 0 ]; then
+		_check upnp risk "secure_mode=0${UPNP_ACL:+; $UPNP_ACL}"
+	elif [ -n "$UPNP_ACL" ]; then
+		_check upnp warning "$UPNP_ACL"
+	else
+		_check upnp ok "enabled"
+	fi
+else
+	_check upnp ok "not installed"
+fi
+
+# 7. DNS rebind protection (dnsmasq)
+REBIND=0
+_dnsmasq() {
+	local rb
+	config_get_bool rb "$1" rebind_protection 1
+	[ "$rb" = 1 ] || REBIND=1
+}
+config_load dhcp
+config_foreach _dnsmasq dnsmasq
+if [ "$REBIND" = 1 ]; then _check dns_rebind warning "rebind_protection=0"; else _check dns_rebind ok ""; fi
+
+# 8. Port forwards from a WAN zone
+if [ -n "$DMZ_LIST" ]; then
+	_check port_forwards risk "$FWD_LIST"
+elif [ -n "$FWD_LIST" ]; then
+	_check port_forwards info "$FWD_LIST"
+else
+	_check port_forwards ok ""
+fi
+
+# 9. VPS API certificate pin (omr-vps-curl.sh): a mismatch flag means a call
+# met another key, no pin means the next call trusts whatever answers
+PIN_RISK="" PIN_WARN=""
+_server() {
+	local disabled ip pin
+	config_get_bool disabled "$1" disabled 0
+	config_get ip "$1" ip
+	[ "$disabled" = 0 ] && [ -n "$ip" ] || return
+	if [ -e "$R/tmp/omr-vps-pin/$1.mismatch" ]; then
+		_append PIN_RISK "$1"
+	else
+		config_get pin "$1" api_pin
+		[ -n "$pin" ] || _append PIN_WARN "$1"
+	fi
+}
+config_load openmptcprouter
+config_foreach _server server
+if [ -n "$PIN_RISK" ]; then
+	_check vps_api_pin risk "$PIN_RISK"
+elif [ -n "$PIN_WARN" ]; then
+	_check vps_api_pin warning "$PIN_WARN"
+else
+	_check vps_api_pin ok ""
+fi
+
+# 10. Firmware age: image files carry the build's SOURCE_DATE_EPOCH as mtime
+f="$R/rom/etc/openwrt_release"
+[ -e "$f" ] || f="$R/etc/openwrt_release"
+built="$(date -r "$f" +%s 2>/dev/null)"
+now="$(date +%s)"
+case "$built" in
+	""|*[!0-9]*) _check firmware_age info "unknown" ;;
+	*)
+		day="$(date -r "$f" +%Y-%m-%d)"
+		if [ "$now" -lt 1704067200 ]; then
+			_check firmware_age info "$day, clock not set"
+		elif [ $((now - built)) -gt $((365 * 86400)) ]; then
+			_check firmware_age warning "$day"
+		else
+			_check firmware_age ok "$day"
+		fi
+		;;
+esac
+}
+
+case "$1" in
+	list)
+		echo '{ "scan": {} }'
+		;;
+	call)
+		case "$2" in
+			scan)
+				_scan
+				printf '{"checks":[%s]}\n' "$OUT"
+				;;
+		esac
+		;;
+esac
