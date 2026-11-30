@@ -97,7 +97,6 @@ struct omr_ep {
 	mptcpd_aid_t id;
 	struct sockaddr_storage addr;
 	mptcpd_flags_t flags;
-	int index;
 	char dev[IF_NAMESIZE];
 	int score;
 	enum ep_state cstate;	// from the score, with hysteresis and hold
@@ -108,6 +107,7 @@ struct omr_ep {
 	bool seen;
 	bool moved;	// cstate changed in this refresh, from prev
 	enum ep_state prev;
+	bool metered;	// its interface is in OMR_MPTCPD_METERED
 };
 
 enum sf_state {
@@ -143,6 +143,7 @@ struct omr_conn {
 	uint64_t since;
 	uint64_t bytes;		// acked and received, from the last diag
 	bool joined;		// gets its additional subflows
+	bool big;		// moved metered_kb: metered WANs join as any
 	unsigned int diag_gen;	// last dump that listed it
 };
 
@@ -154,6 +155,7 @@ struct omr_metric {
 	char ip[INET6_ADDRSTRLEN];
 	int score;
 	bool online;
+	bool metered;
 	bool seen;
 };
 
@@ -168,6 +170,8 @@ static struct {
 	unsigned int max_fails;
 	unsigned int join_kb;
 	unsigned int join_delay;
+	unsigned int metered_kb;
+	char const *metered;	// interface names, space separated
 	char const *metrics_dir;
 } cfg;
 
@@ -184,6 +188,7 @@ static uint32_t g_diag_seq;
 static unsigned int g_diag_gen;
 static uint64_t g_diag_last;
 static bool g_diag_failed;	// no byte counts: joins at once
+static bool g_metered;		// an endpoint is metered: sizes read after joins
 
 // ----------------------------------------------------------------
 //                          Helpers
@@ -304,6 +309,22 @@ static unsigned int env_uint(char const *name, unsigned int def,
 //                       Congestion scores
 // ----------------------------------------------------------------
 
+static bool word_listed(char const *list, char const *word)
+{
+	size_t const len = strlen(word);
+
+	for (char const *p = list; p != NULL && *p != '\0'; ) {
+		size_t const n = strcspn(p, " ");
+
+		if (n == len && n != 0 && strncmp(p, word, n) == 0)
+			return true;
+		p += n;
+		p += strspn(p, " ");
+	}
+
+	return false;
+}
+
 static bool metric_match_file(void const *a, void const *b)
 {
 	return strcmp(((struct omr_metric const *) a)->file, b) == 0;
@@ -330,10 +351,16 @@ static void metric_parse(struct omr_metric *m, char const *path)
 	m->ip[0] = '\0';
 	m->score = SCORE_UNKNOWN;
 	m->online = false;
+	m->metered = false;
 
 	root = json_object_from_file(path);
 	if (root == NULL)
 		return;
+
+	if (json_object_object_get_ex(root, "interface", &o)
+	    && json_object_is_type(o, json_type_string))
+		m->metered = word_listed(cfg.metered,
+					 json_object_get_string(o));
 
 	if (json_object_object_get_ex(root, "device", &o)
 	    && json_object_is_type(o, json_type_string))
@@ -421,6 +448,13 @@ static void metrics_read(void)
  * subflows then follow the endpoint flags alone, as with the in-kernel
  * path manager.
  */
+static bool metric_is_ep(struct omr_metric const *m,
+			 struct omr_ep const *ep, char const *ip)
+{
+	return ep->dev[0] != '\0' ? strcmp(m->dev, ep->dev) == 0
+		: strcmp(m->ip, ip) == 0;
+}
+
 static int ep_score(struct omr_ep const *ep)
 {
 	time_t const now = time(NULL);
@@ -432,8 +466,7 @@ static int ep_score(struct omr_ep const *ep)
 	     e; e = e->next) {
 		struct omr_metric const *const m = e->data;
 
-		if (ep->dev[0] != '\0' ? strcmp(m->dev, ep->dev) != 0
-		    : strcmp(m->ip, ip) != 0)
+		if (!metric_is_ep(m, ep, ip))
 			continue;
 
 		// A stale file of a renamed WAN may come before the live one
@@ -445,6 +478,28 @@ static int ep_score(struct omr_ep const *ep)
 	}
 
 	return SCORE_UNKNOWN;
+}
+
+// Whatever the file's age: being metered is a property of the WAN, and the
+// metrics files are the only place naming the interface of a device
+static bool ep_metered(struct omr_ep const *ep)
+{
+	char ip[INET6_ADDRSTRLEN];
+
+	if (cfg.metered == NULL)
+		return false;
+
+	sa_ntop(&ep->addr, ip, sizeof(ip));
+
+	for (struct l_queue_entry const *e = l_queue_get_entries(g_metrics);
+	     e; e = e->next) {
+		struct omr_metric const *const m = e->data;
+
+		if (m->metered && metric_is_ep(m, ep, ip))
+			return true;
+	}
+
+	return false;
 }
 
 // ----------------------------------------------------------------
@@ -521,6 +576,7 @@ static void eps_apply_states(uint64_t now)
 {
 	// Per address family: a connection joins from its own family only
 	struct omr_ep *best[2] = { NULL, NULL };
+	int best_score[2] = { 0, 0 };
 	bool any_active[2] = { false, false };
 	char ip[INET6_ADDRSTRLEN];
 
@@ -540,10 +596,21 @@ static void eps_apply_states(uint64_t now)
 		if (!ep_usable(ep) || (ep->flags & MPTCPD_ADDR_FLAG_BACKUP))
 			continue;
 
-		if (ep->cstate == EP_ACTIVE)
+		if (ep->cstate == EP_ACTIVE) {
 			any_active[v6] = true;
-		else if (best[v6] == NULL || ep->score < best[v6]->score)
-			best[v6] = ep;
+		} else {
+			// The WAN kept so far stays kept until another one is
+			// less congested by more than the hysteresis: two
+			// congested WANs swapping places each cycle flipped it,
+			// and every connection with it
+			int const s = ep->score - (ep->state == EP_ACTIVE
+						   ? (int) cfg.hysteresis : 0);
+
+			if (best[v6] == NULL || s < best_score[v6]) {
+				best[v6] = ep;
+				best_score[v6] = s;
+			}
+		}
 	}
 
 	/*
@@ -648,7 +715,7 @@ static void sf_failed(struct omr_sf *sf, uint64_t now)
 
 static void sf_create(struct omr_conn *c, struct omr_ep const *ep,
 		      struct omr_raddr const *r, struct omr_sf *sf,
-		      uint64_t now)
+		      bool backup, uint64_t now)
 {
 	int err;
 
@@ -668,7 +735,7 @@ static void sf_create(struct omr_conn *c, struct omr_ep const *ep,
 	 * does). Elsewhere the join is not backup and no MP_PRIO follows,
 	 * sf->backup records the request, not what the kernel did.
 	 */
-	sf->backup = ep_wants_backup(ep);
+	sf->backup = backup;
 	err = mptcpd_pm_add_subflow(g_pm, c->token, ep->id, r->id,
 				    (struct sockaddr const *) &ep->addr,
 				    (struct sockaddr const *) &r->addr,
@@ -740,27 +807,52 @@ static bool sf_stale(void *data, void *user_data)
 	return true;
 }
 
+// The WAN of the initial subflow can't carry the connection alone
+static char const *conn_trouble(struct omr_conn const *c)
+{
+	struct omr_ep const *ep;
+
+	if (c->ep_id == 0)
+		return NULL;
+
+	ep = l_queue_find(g_eps, ep_match_id, L_UINT_TO_PTR(c->ep_id));
+	if (ep == NULL || ep->missing != 0
+	    || !sa_equal(&ep->addr, &c->laddr, false))
+		return "its WAN left";
+	if (ep_wants_backup(ep))
+		return "its WAN is backup or congested";
+
+	return NULL;
+}
+
+// Without the sizes, a metered WAN joins as any other, as in-kernel
+static bool conn_big(struct omr_conn *c)
+{
+	if (!c->big && (g_diag_failed
+			|| c->bytes >= (uint64_t) cfg.metered_kb * 1024))
+		c->big = true;
+
+	return c->big;
+}
+
+// Sizes still matter: for its joins, or for its metered joins
+static bool conn_waits(struct omr_conn *c)
+{
+	return !c->joined || (g_metered && !conn_big(c));
+}
+
 /*
  * Decided once per connection: the joins pay off for one that moves data
  * or lasts, and are the way out for one whose initial WAN is going away.
  */
 static bool conn_joined(struct omr_conn *c, uint64_t now)
 {
-	struct omr_ep const *ep;
-	char const *why = NULL;
+	char const *why;
 
 	if (c->joined)
 		return true;
 
-	if (c->ep_id != 0) {
-		ep = l_queue_find(g_eps, ep_match_id, L_UINT_TO_PTR(c->ep_id));
-		if (ep == NULL || ep->missing != 0
-		    || !sa_equal(&ep->addr, &c->laddr, false))
-			why = "its WAN left";
-		else if (ep_wants_backup(ep))
-			why = "its WAN is backup or congested";
-	}
-
+	why = conn_trouble(c);
 	if (why == NULL) {
 		if (c->bytes >= (uint64_t) cfg.join_kb * 1024)
 			why = "data";
@@ -784,6 +876,7 @@ static void conn_reconcile(struct omr_conn *c, uint64_t now)
 {
 	struct omr_raddr const *first = NULL;
 	unsigned int extra;
+	bool big, trouble;
 
 	l_queue_foreach_remove(c->sfs, sf_stale, c);
 
@@ -792,6 +885,8 @@ static void conn_reconcile(struct omr_conn *c, uint64_t now)
 		return;
 
 	extra = conn_extra_subflows(c);
+	big = conn_big(c);
+	trouble = conn_trouble(c) != NULL;
 
 	// A "subflow" endpoint without "fullmesh" joins the initial remote
 	// address only, as the in-kernel path manager does
@@ -803,7 +898,11 @@ static void conn_reconcile(struct omr_conn *c, uint64_t now)
 	for (struct l_queue_entry const *e = l_queue_get_entries(g_eps);
 	     e; e = e->next) {
 		struct omr_ep *const ep = e->data;
-		bool const want_backup = ep_wants_backup(ep);
+		// A metered WAN carries a small connection only as its way
+		// out, and then as backup: the other WANs first
+		bool const metered_wait = ep->metered && !big;
+		bool const may_join = !metered_wait || trouble;
+		bool const want_backup = ep_wants_backup(ep) || metered_wait;
 
 		if (ep->missing != 0)
 			continue;
@@ -819,12 +918,13 @@ static void conn_reconcile(struct omr_conn *c, uint64_t now)
 				continue;
 
 			if (sf == NULL) {
-				if (ep_usable(ep) && !r->no_join
+				if (ep_usable(ep) && !r->no_join && may_join
 				    && ep->state != EP_DROPPED
 				    && extra < g_subflow_limit
 				    && ((ep->flags & MPTCPD_ADDR_FLAG_FULLMESH)
 					|| r == first)) {
-					sf_create(c, ep, r, NULL, now);
+					sf_create(c, ep, r, NULL, want_backup,
+						  now);
 					extra++;
 				}
 				continue;
@@ -843,11 +943,13 @@ static void conn_reconcile(struct omr_conn *c, uint64_t now)
 					sf_failed(sf, now);
 				break;
 			case SF_WAIT:
-				if (ep_usable(ep) && ep->state != EP_DROPPED
+				if (ep_usable(ep) && !r->no_join && may_join
+				    && ep->state != EP_DROPPED
 				    && sf->fails < cfg.max_fails
 				    && now >= sf->when
 				    && extra < g_subflow_limit) {
-					sf_create(c, ep, r, sf, now);
+					sf_create(c, ep, r, sf, want_backup,
+						  now);
 					extra++;
 				}
 				break;
@@ -868,13 +970,18 @@ static void conn_reconcile(struct omr_conn *c, uint64_t now)
 				if (!sf->initial && now - sf->when < PRIO_DELAY)
 					break;
 
-				if (sf->backup != want_backup
+				// The initial subflow on a metered WAN is the
+				// routing's choice, not this plugin's
+				bool const b = sf->initial ? ep_wants_backup(ep)
+					: want_backup;
+
+				if (sf->backup != b
 				    && mptcpd_pm_set_backup(
 					    g_pm, c->token,
 					    (struct sockaddr *) &sf->laddr,
 					    (struct sockaddr *) &sf->raddr,
-					    want_backup) == 0)
-					sf->backup = want_backup;
+					    b) == 0)
+					sf->backup = b;
 				break;
 			}
 		}
@@ -1052,7 +1159,7 @@ static void conn_pending_cb(void const *key, void *value, void *user_data)
 {
 	(void) key;
 
-	if (!((struct omr_conn *) value)->joined)
+	if (conn_waits(value))
 		*(bool *) user_data = true;
 }
 
@@ -1078,7 +1185,7 @@ static void conn_join_cb(void const *key, void *value, void *user_data)
 
 	(void) key;
 
-	if (!c->joined)
+	if (conn_waits(c))
 		conn_reconcile(c, *(uint64_t *) user_data);
 }
 
@@ -1146,6 +1253,7 @@ static void dump_cb(struct mptcpd_addr_info const *info, void *data)
 	mptcpd_aid_t const id = mptcpd_addr_info_get_id(info);
 	struct sockaddr_storage addr;
 	struct omr_ep *ep;
+	int index;
 
 	(void) data;
 
@@ -1177,8 +1285,8 @@ static void dump_cb(struct mptcpd_addr_info const *info, void *data)
 	}
 
 	ep->flags = mptcpd_addr_info_get_flags(info);
-	ep->index = mptcpd_addr_info_get_index(info);
-	if (ep->index <= 0 || if_indextoname(ep->index, ep->dev) == NULL)
+	index = mptcpd_addr_info_get_index(info);
+	if (index <= 0 || if_indextoname(index, ep->dev) == NULL)
 		ep->dev[0] = '\0';
 	ep->seen = true;
 }
@@ -1205,10 +1313,18 @@ static bool ep_gone(void *data, void *user_data)
 static void dump_done(void *data)
 {
 	uint64_t now = now_s();
+	char ip[INET6_ADDRSTRLEN];
+	bool metered;
 
 	(void) data;
 
+	// mptcpd frees a dump still running after omr_exit and calls this
+	// then (musl's dlclose keeps the code mapped)
+	if (g_eps == NULL)
+		return;
+
 	g_dumping = false;
+	g_metered = false;
 
 	for (struct l_queue_entry const *e = l_queue_get_entries(g_eps);
 	     e; e = e->next) {
@@ -1216,6 +1332,13 @@ static void dump_done(void *data)
 
 		ep->missing = ep->seen ? 0 : ep->missing + 1;
 		ep->score = ep_score(ep);
+		metered = ep_metered(ep);
+		if (metered != ep->metered)
+			l_info("%s: %s %s (id %u) %s", PLUGIN_NAME, ep->dev,
+			       sa_ntop(&ep->addr, ip, sizeof(ip)), ep->id,
+			       metered ? "metered" : "not metered");
+		ep->metered = metered;
+		g_metered |= metered;
 	}
 
 	l_queue_foreach_remove(g_eps, ep_gone, NULL);
@@ -1476,6 +1599,8 @@ static int omr_init(struct mptcpd_pm *pm)
 	cfg.max_fails  = env_uint("OMR_MPTCPD_MAX_FAILS", 3, 1, 1000);
 	cfg.join_kb    = env_uint("OMR_MPTCPD_JOIN_KB", 512, 0, 4194304);
 	cfg.join_delay = env_uint("OMR_MPTCPD_JOIN_DELAY", 10, 0, 86400);
+	cfg.metered_kb = env_uint("OMR_MPTCPD_METERED_KB", 10240, 0, 4194304);
+	cfg.metered    = getenv("OMR_MPTCPD_METERED");
 	cfg.metrics_dir = getenv("OMR_METRICS_DIR");
 	if (cfg.metrics_dir == NULL || *cfg.metrics_dir == '\0')
 		cfg.metrics_dir = "/tmp/metrics";
@@ -1508,9 +1633,12 @@ static int omr_init(struct mptcpd_pm *pm)
 	g_tick = l_timeout_create(1, tick, NULL, NULL);
 	g_join_tick = l_timeout_create(1, join_tick, NULL, NULL);
 
-	l_info("%s: initialized: joins after %u kB or %us, backup at %u, "
+	l_info("%s: initialized: joins after %u kB or %us, metered WANs "
+	       "(%s) after %u kB, backup at %u, "
 	       "drop at %u, hysteresis %u, hold %us, every %us from %s",
-	       PLUGIN_NAME, cfg.join_kb, cfg.join_delay, cfg.backup,
+	       PLUGIN_NAME, cfg.join_kb, cfg.join_delay,
+	       cfg.metered && *cfg.metered ? cfg.metered : "none",
+	       cfg.metered_kb, cfg.backup,
 	       cfg.drop, cfg.hysteresis, cfg.hold, cfg.interval,
 	       cfg.metrics_dir);
 
@@ -1529,8 +1657,11 @@ static void omr_exit(struct mptcpd_pm *pm)
 		close(g_diag_fd);
 	g_diag_fd = -1;
 	l_hashmap_destroy(g_conns, conn_free);
+	g_conns = NULL;
 	l_queue_destroy(g_eps, l_free);
+	g_eps = NULL;
 	l_queue_destroy(g_metrics, l_free);
+	g_metrics = NULL;
 
 	l_info("%s: exited", PLUGIN_NAME);
 }

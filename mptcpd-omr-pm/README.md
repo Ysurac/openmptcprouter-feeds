@@ -6,7 +6,7 @@ plugin for OpenMPTCProuter. With the userspace path manager
 creates them, for the MPTCP connections the router opens (proxies, VPNs),
 from the addresses of the in-kernel endpoint table.
 
-It differs from the in-kernel path manager in two ways:
+It differs from the in-kernel path manager in three ways:
 
 - **Lazy joins.** Through the proxy each LAN connection is its own MPTCP
   connection to the VPS, and most are web requests that end before their
@@ -20,6 +20,12 @@ It differs from the in-kernel path manager in two ways:
   without waiting for its subflow to go stale. The in-kernel path manager
   can't do this for userspace-managed connections: an endpoint flag change
   (`ip mptcp endpoint change id N backup`) skips them.
+- **Metered WANs.** A WAN listed as metered (LTE, satellite) carries a
+  connection only once that connection moved `metered_kb` kB, or as a
+  way out when the WAN of its initial subflow left, is backup or is
+  congested. Web browsing stays off it, large downloads use every WAN.
+  The in-kernel path manager has two choices only: every connection
+  gets a subflow on the WAN, or every one gets a backup subflow there.
 
 ## Endpoint table
 
@@ -37,14 +43,16 @@ backup.
 
 ## Requirements
 
-- Kernel 5.14 or newer (the init script checks this).
+- Kernel 6.5 or newer: an older kernel reports no byte counters for a
+  connection, and no connection ever joins. OMR builds 6.18.
 - On the router: `mptcp_pm_type` set to `1` (userspace) and mptcpd enabled.
 - On the VPS: the in-kernel path manager (`pm_type` 0). The userspace path
   manager accepts no joins unless a listener runs, and the VPS runs none.
   openmptcprouter-vps keeps the VPS on `pm_type` 0 whatever the router
   uses.
-- omr-metrics for the congestion part. Without its files `omr_pm` still
-  does the lazy joins, and every WAN follows its endpoint flags alone.
+- omr-metrics for the congestion part and the metered WANs. Without its
+  files `omr_pm` still does the lazy joins, and every WAN follows its
+  endpoint flags alone.
 
 ## Enabling
 
@@ -69,13 +77,16 @@ listed. Without that option it would load every `.so` in `/usr/lib/mptcpd`.
 
 The init script reads these from `network.globals` and passes them to the
 plugin as environment variables. An empty or invalid value falls back to
-the default (the init script logs `invalid omr_pm settings`). There is no
-LuCI field for them yet.
+the default (the init script logs `invalid omr_pm settings`). In LuCI they
+are on *Network → MPTCP*, shown once `omr_pm.so` is among the *MPTCPd path
+managers*; an empty field means the default.
 
 | uci option | Environment | Default | Range | Meaning |
 |---|---|---|---|---|
 | `mptcpd_join_kb` | `OMR_MPTCPD_JOIN_KB` | 512 | 0–4194304 | kB acked + received before a connection joins. 0 joins at once. |
-| `mptcpd_join_delay` | `OMR_MPTCPD_JOIN_DELAY` | 10 | 0–86400 | Seconds after which a connection joins, whatever it moved. |
+| `mptcpd_join_delay` | `OMR_MPTCPD_JOIN_DELAY` | 10 | 0–86400 | Seconds after which a connection joins, whatever it moved. 0 turns this off: only `join_kb` then makes a connection join. |
+| `mptcpd_metered` | `OMR_MPTCPD_METERED` | none | interface names | Metered WANs (uci list, the variable is space separated). |
+| `mptcpd_metered_kb` | `OMR_MPTCPD_METERED_KB` | 10240 | 0–4194304 | kB acked + received before a connection joins over a metered WAN like over any other. 0: metered WANs are used as any other. |
 | `mptcpd_congestion_backup` | `OMR_MPTCPD_BACKUP` | 60 | 0–100 | Score at which a WAN's subflows go backup. 0 disables. |
 | `mptcpd_congestion_drop` | `OMR_MPTCPD_DROP` | 0 | 0–100 | Score at which a WAN's subflows are closed. 0 disables. Must be above `backup`, or it is disabled. |
 | `mptcpd_congestion_hysteresis` | `OMR_MPTCPD_HYSTERESIS` | 15 | 0–100 | A WAN recovers only once its score is below the threshold minus this. Capped at the lowest threshold − 1. |
@@ -146,6 +157,36 @@ Setting the priority of a new subflow right after it comes up can fail:
 until the peer has acked the third ACK of the join, the kernel answers
 MP_PRIO with "subflow not found". The plugin therefore waits 2 seconds
 before setting a new subflow's priority.
+
+## Metered WANs
+
+```sh
+uci add_list network.globals.mptcpd_metered=wan3
+uci set network.globals.mptcpd_metered_kb=20480
+uci commit network
+/etc/init.d/mptcpd restart
+```
+
+A joined connection gets a subflow on a metered WAN in two cases:
+
+- it moved `metered_kb` kB: the subflow has normal priority and carries
+  data as on any WAN;
+- the WAN of its initial subflow left, is backup or is congested: the
+  subflow has backup priority. The scheduler sends on it only while no
+  other subflow can carry the connection.
+
+A subflow opened as a way out goes to normal priority once its
+connection reaches `metered_kb`. The initial subflow is never moved: if
+the routing puts it on a metered WAN, it stays there.
+
+While a metered WAN is set, the plugin keeps reading the size of every
+connection below `metered_kb`, once a second, not only of the pending
+ones.
+
+The plugin finds a metered WAN's endpoint through its omr-metrics file
+(`interface` and `device` or `device_ip`). Without that file the WAN is
+not seen as metered and joins as any other. `logread -e omr_pm` shows
+`<device> <ip> (id N) metered` once it is found.
 
 ## Logs
 

@@ -289,14 +289,20 @@ return L.view.extend({
 		o.default = "1";
 		o.retain = true;
 
-		o = s.option(form.ListValue, "mptcpd_enable", _("Enable MPTCPd"));
+		/* MPTCPd options in a box of their own on the same globals section;
+		 * depends() looks options up by cbid, so mptcp_pm_type of the first
+		 * box still shows and hides them */
+		var d = m.section(form.TypedSection, 'globals', _('MPTCPd'), _('Used with the userspace path manager only.'));
+		d.anonymous = true;
+
+		o = d.option(form.ListValue, "mptcpd_enable", _("Enable MPTCPd"));
 		o.depends("mptcp_pm_type","1");
 		o.value("enable", _("enable"));
 		o.value("disable", _("disable"));
 		o.default = "disable";
 		o.retain = true;
 
-		o = s.option(form.DynamicList, "mptcpd_path_manager", _("MPTCPd path managers"));
+		o = d.option(form.DynamicList, "mptcpd_path_manager", _("MPTCPd path managers"));
 		o.load = function(section_id) {
 			return L.resolveDefault(fs.list('/usr/lib/mptcpd'), []).then(L.bind(function(entries) {
 				for (var i = 0; i < entries.length; i++)
@@ -308,7 +314,7 @@ return L.view.extend({
 		o.depends("mptcp_pm_type","1");
 		o.retain = true;
 
-		o = s.option(form.DynamicList, "mptcpd_plugins", _("MPTCPd plugins"));
+		o = d.option(form.DynamicList, "mptcpd_plugins", _("MPTCPd plugins"));
 		o.load = function(section_id) {
 			return L.resolveDefault(fs.list('/usr/lib/mptcpd'), []).then(L.bind(function(entries) {
 				for (var i = 0; i < entries.length; i++)
@@ -320,7 +326,7 @@ return L.view.extend({
 		o.depends("mptcp_pm_type","1");
 		o.retain = true;
 
-		o = s.option(form.DynamicList, "mptcpd_addr_flags", _("MPTCPd Address annoucement flags"));
+		o = d.option(form.DynamicList, "mptcpd_addr_flags", _("MPTCPd Address annoucement flags"));
 		o.value("subflow","subflow");
 		o.value("signal","signal");
 		o.value("backup","backup");
@@ -328,12 +334,38 @@ return L.view.extend({
 		o.depends("mptcp_pm_type","1");
 		o.retain = true;
 
-		o = s.option(form.DynamicList, "mptcpd_notify_flags", _("MPTCPd Address notification flags"));
+		o = d.option(form.DynamicList, "mptcpd_notify_flags", _("MPTCPd Address notification flags"));
 		o.value("existing","existing");
 		o.value("skip_link_local","skip_link_local");
 		o.value("skip_loopback","skip_loopback");
 		o.depends("mptcp_pm_type","1");
 		o.retain = true;
+
+		/* omr_pm settings: shown only when omr_pm is a selected path manager
+		 * (the list's form value is tested as "a.so,b.so"). Empty means the
+		 * plugin default, given as placeholder: no .default, so an untouched
+		 * field is not written on save. */
+		var omrPm = function(name, title, descr, range, placeholder) {
+			var opt = d.option(form.Value, name, title, descr);
+			opt.datatype = 'range(' + range + ')';
+			opt.placeholder = placeholder;
+			opt.depends('mptcpd_path_manager', /(^|,)omr_pm(\.so)?(,|$)/);
+			opt.retain = true;
+			return opt;
+		};
+		omrPm('mptcpd_join_kb', _('Join threshold (kB)'), _('An MPTCP connection opens its additional subflows once it has sent and received this much data. 0 opens them at once.'), '0,4194304', '512');
+		omrPm('mptcpd_join_delay', _('Join delay (s)'), _('Seconds after which an MPTCP connection opens its additional subflows, whatever it moved. 0 turns this off.'), '0,86400', '10');
+		o = d.option(widgets.NetworkSelect, 'mptcpd_metered', _('Metered WANs'), _('WANs that carry a connection only once it has moved the metered threshold, or when its own WAN is down or congested. Needs omr-metrics.'));
+		o.multiple = true;
+		o.nocreate = true;
+		o.depends('mptcpd_path_manager', /(^|,)omr_pm(\.so)?(,|$)/);
+		o.retain = true;
+		omrPm('mptcpd_metered_kb', _('Metered threshold (kB)'), _('An MPTCP connection uses the metered WANs like the others once it has sent and received this much data. 0 uses them at once.'), '0,4194304', '10240');
+		omrPm('mptcpd_congestion_backup', _('Congestion score for backup'), _('Congestion score (0-100, computed by omr-metrics) at which the subflows of a WAN go backup. 0 disables.'), '0,100', '60');
+		omrPm('mptcpd_congestion_drop', _('Congestion score to close subflows'), _('Congestion score at which the subflows of a WAN are closed. Must be above the backup score. 0 disables.'), '0,100', '0');
+		omrPm('mptcpd_congestion_hysteresis', _('Congestion hysteresis'), _('A WAN gets back to a better state only once its score is this much below the threshold.'), '0,100', '15');
+		omrPm('mptcpd_congestion_hold', _('Congestion hold time (s)'), _('Minimum seconds a WAN stays in a worse state before it recovers.'), '0,86400', '30');
+		omrPm('mptcpd_congestion_interval', _('Congestion check interval (s)'), _('Seconds between two reads of the omr-metrics congestion scores.'), '1,3600', '5');
 
 		// One value above the kernel's maximum made "ip mptcp limits set"
 		// fail for both limits
