@@ -427,6 +427,48 @@ return L.view.extend({
 			_('Optional comment to help identify the purpose of this rule.'));
 		o.rmempty = true;
 
+		s = m.section(form.GridSection, 'dscp', _('DSCP'),
+			_('Create rules that match traffic arriving from the LAN with a DSCP value already set by the device. A DSCP value set by this router is not matched.'));
+		s.addremove = true;
+		s.anonymous = true;
+		s.nodescriptions = true;
+
+		o = s.option(form.Flag, 'enabled', _('Enabled'),
+			_('Enable or disable this bypass rule without deleting it.'));
+		o.default = o.enabled;
+
+		o = s.option(form.ListValue, 'dscp', _('DSCP value'),
+			_('DSCP value to match.'));
+		o.rmempty = false;
+		o.value('cs0', 'CS0 (0) - Best Effort');
+		o.value('cs1', 'CS1 (8)');
+		o.value('cs2', 'CS2 (16)');
+		o.value('cs3', 'CS3 (24)');
+		o.value('cs4', 'CS4 (32)');
+		o.value('cs5', 'CS5 (40)');
+		o.value('cs6', 'CS6 (48)');
+		o.value('cs7', 'CS7 (56)');
+		o.value('af11', 'AF11 (10)');
+		o.value('af12', 'AF12 (12)');
+		o.value('af13', 'AF13 (14)');
+		o.value('af21', 'AF21 (18)');
+		o.value('af22', 'AF22 (20)');
+		o.value('af23', 'AF23 (22)');
+		o.value('af31', 'AF31 (26)');
+		o.value('af32', 'AF32 (28)');
+		o.value('af33', 'AF33 (30)');
+		o.value('af41', 'AF41 (34)');
+		o.value('af42', 'AF42 (36)');
+		o.value('af43', 'AF43 (38)');
+		o.value('ef', 'EF (46) - Expedited Forwarding');
+		o.value('le', 'LE (1) - Lower Effort');
+
+		addOutputInterfaces(s, false);
+
+		o = s.option(form.Value, 'note', _('Note'),
+			_('Optional comment to help identify the purpose of this rule.'));
+		o.rmempty = true;
+
 		s = m.section(form.GridSection, 'macs', _('MAC-Address'),
 			_('Create rules that match traffic from specific client devices by MAC address.'));
 		s.addremove = true;

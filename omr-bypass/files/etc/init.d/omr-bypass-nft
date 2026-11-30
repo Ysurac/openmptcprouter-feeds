@@ -645,7 +645,7 @@ _wan_groups_setup() {
 	local t key id used="" metrics
 	_wan_groups=""
 	config_load omr-bypass
-	for t in domains ips macs lan_ip dest_port src_port asns dpis categories; do
+	for t in domains ips macs lan_ip dest_port src_port dscp asns dpis categories; do
 		config_foreach _wan_groups_collect "$t"
 	done
 	# A WAN's own bypass mark is 0x4539<metric>: a group id equal to a
@@ -1731,6 +1731,59 @@ _bypass_src_port() {
 			EOF
 		done
 	fi
+}
+
+# _bypass_dscp_match <section>: LAN traffic that arrives with a DSCP class
+# already set (by the client, a switch, a phone) goes out the rule's
+# interface. fw4 matches one class per rule, so these rules are written here
+# rather than in the per-interface skeleton. They go to the hashed batch
+# disabled and are enabled after the gate, like the skeleton: a reload_rules
+# wipe disables them and the gate skips an unchanged batch.
+_bypass_dscp_match() {
+	local intf enabled dscp count protocol zone ipv46 r
+	config_get enabled $1 enabled
+	[ "$enabled" = "0" ] && return
+	_rule_dscp dscp $1
+	[ -z "$dscp" ] && return
+	_get_rule_intf intf $1
+	intf=$(_map_intf_device "$intf")
+	intf=$(_sanitize_intf_key "$intf")
+	case "$intf" in
+		"") return ;;
+		default|all) intf="all"; count="" ;;
+		none) count="" ;;
+		*)
+			# no id: not a multipath interface, or too many WAN lists
+			count="$(uci -q get "omr-bypass.${intf}.id")"
+			[ -z "$count" ] && return
+			;;
+	esac
+	if [ "$disableipv6" = "0" ]; then
+		protocol="4 6"
+	else
+		protocol="4"
+	fi
+	for zone in $(_get_firewall_zones); do
+		for ipv46 in $protocol; do
+			r="omr_dst_bypass_${intf}_dscp_${dscp}_${ipv46}_${zone}"
+			cat >> "$_fw_uci_batch" <<-EOF
+				set firewall.${r}=rule
+				set firewall.${r}.name="${r}"
+				set firewall.${r}.src="${zone}"
+				set firewall.${r}.dest='*'
+				set firewall.${r}.family="ipv${ipv46}"
+				set firewall.${r}.proto='all'
+				set firewall.${r}.dscp="${dscp}"
+				set firewall.${r}.enabled='0'
+			EOF
+			if [ "$intf" = "none" ]; then
+				echo "set firewall.${r}.target='DROP'" >> "$_fw_uci_batch"
+			else
+				printf '%s\n' "set firewall.${r}.target='MARK'" "set firewall.${r}.set_mark=\"0x${ipv46}539${count}\"" >> "$_fw_uci_batch"
+			fi
+			_omr_defer uci -q set "firewall.${r}.enabled=1"
+		done
+	done
 }
 
 # The dpis/category loops (and the nDPId collect) run before _omr_hash_gate:
@@ -3227,6 +3280,7 @@ start_service() {
 	: > "$_omr_defer_file"
 	config_foreach _bypass_proto_without_ndpi dpis
 	config_foreach _bypass_category categories
+	config_foreach _bypass_dscp_match dscp
 	if [ "$_omr_ndpid" = "1" ]; then
 		_bypass_proto_ndpid_list=""
 		_ndpid_fw_needed=0
