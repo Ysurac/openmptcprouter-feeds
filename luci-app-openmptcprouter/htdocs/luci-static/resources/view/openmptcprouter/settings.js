@@ -360,10 +360,13 @@ return view.extend({
 			_('Disable multipath test'),
 			_('Disable multipath test display in status page'));
 
-		o = s.taboption('other', form.Flag, 'banudpip',
-			_('Force TCP failback in compatible applications'),
-			_('Force TCP failback in Zoom, Microsoft Teams and Google Net'));
-		o.cfgvalue = function() { return fwBanudp; };
+		/* The firewall rules come from the optional omr-banudpip package */
+		if (uci.get('firewall', 'omr_dst_udp_banip_rule_v4')) {
+			o = s.taboption('other', form.Flag, 'banudpip',
+				_('Force TCP failback in compatible applications'),
+				_('Force TCP failback in Zoom, Microsoft Teams and Google Net'));
+			o.cfgvalue = function() { return fwBanudp; };
+		}
 
 		o = s.taboption('other', form.Flag, 'debug',
 			_('Debug'),
