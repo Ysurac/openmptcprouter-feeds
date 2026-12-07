@@ -20,6 +20,7 @@ PKG_SOURCE_URL:=https://github.com/linux-mobile-broadband/libqmi.git
 PKG_BUILD_FLAGS:=gc-sections
 
 PKG_MAINTAINER:=Nicholas Smith <nicholas@nbembedded.com>
+PKG_CPE_ID:=cpe:/a:libqmi_project:libqmi
 
 include $(INCLUDE_DIR)/package.mk
 

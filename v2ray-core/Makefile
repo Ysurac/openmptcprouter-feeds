@@ -15,6 +15,7 @@ PKG_SOURCE_VERSION:=e29ac2e65af1ccdbdf85477fd87530d0d8f7c693
 
 PKG_LICENSE:=MIT
 PKG_LICENSE_FILES:=LICENSE
+PKG_CPE_ID:=cpe:/a:v2fly:v2ray-core
 PKG_MAINTAINER:=Tianling Shen <cnsztl@immortalwrt.org>
 
 PKG_BUILD_DEPENDS:=golang/host

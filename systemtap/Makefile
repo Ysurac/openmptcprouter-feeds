@@ -21,6 +21,7 @@ PKG_BUILD_DEPENDS:=systemtap/host
 PKG_INSTALL:=1
 
 PKG_LICENSE:=GPL-2.0-or-later
+PKG_CPE_ID:=cpe:/a:systemtap:systemtap
 
 include $(INCLUDE_DIR)/host-build.mk
 include $(INCLUDE_DIR)/package.mk

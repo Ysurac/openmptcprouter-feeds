@@ -19,6 +19,7 @@ PKG_SOURCE_VERSION:=08644db02d43478f802755903212f5ee506af73b
 PKG_VERSION:=1.14.20251103
 PKG_LICENSE:=GPL-2.0
 PKG_LICENSE_FILES:=COPYING
+PKG_CPE_ID:=cpe:/a:cryptodev-linux:cryptodev-linux
 
 PKG_MAINTAINER:=Yannick Chabanois <contact@openmptcprouter.com>
 
