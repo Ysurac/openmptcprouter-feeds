@@ -1,0 +1,31 @@
+#!/bin/sh
+
+[ ! -e /etc/init.d/omr-bypass ] && exit 0
+# The prefixes of the ASN rules are fetched again from RIPE every
+# asn_update, by a rules reload (omr-bypass bypass_asn). It was a cron line
+# at 2 AM every day, rules or not. The reload can restart fw4 and dnsmasq
+# (#4353): it runs at the hour of the domains IP refresh, reload_rules_hour.
+uci -q show omr-bypass | grep -q '=asns$' || exit 0
+case "$(uci -q get omr-bypass.global.asn_update)" in
+	disabled) exit 0 ;;
+	weekly) _bypass_asn_every=604800 ;;
+	monthly) _bypass_asn_every=2592000 ;;
+	*) _bypass_asn_every=86400 ;;
+esac
+_bypass_asn_hour="$(uci -q get omr-bypass.global.reload_rules_hour)"
+_bypass_asn_hour="${_bypass_asn_hour:-2}"
+# LuCI stores "8", date gives "08"
+[ "${#_bypass_asn_hour}" = "1" ] && _bypass_asn_hour="0$_bypass_asn_hour"
+if [ "$_bypass_asn_hour" = "hourly" ] || [ "$(date +%H)" = "$_bypass_asn_hour" ]; then
+	# asn_lc: the last start or reload (any of them fetches the prefixes).
+	# An hour of slack: the hour is the same every day, the minute is not.
+	_bypass_asn_lc=$(uci -q -P /var/state get omr-bypass.global.asn_lc)
+	if [ $(($(date +%s) - ${_bypass_asn_lc:-0})) -ge $((_bypass_asn_every - 3600)) ]; then
+		# set now, the reload sets it again: not started twice meanwhile
+		uci -q -P /var/state revert omr-bypass.global.asn_lc
+		uci -q -P /var/state set omr-bypass.global.asn_lc="$(date +%s)"
+		_log "Refresh the OMR-ByPass ASN prefixes"
+		# in the background: RIPE answers slowly for a large AS
+		/etc/init.d/omr-bypass bypass_asn >/dev/null 2>&1 &
+	fi
+fi

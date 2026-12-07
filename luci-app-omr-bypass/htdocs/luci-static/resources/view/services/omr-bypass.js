@@ -169,6 +169,37 @@ return L.view.extend({
 		o.optional = false;
 		o.rmempty = false;
 
+		o = s.option(form.ListValue, 'db_update', _('Protocols database update'),
+			_('How often the database of protocols and services used by the bypass rules is downloaded again. A download is only used when it is a valid database.'));
+		o.value('disabled', _('Disabled'));
+		o.value('daily', _('Daily'));
+		o.value('weekly', _('Weekly'));
+		o.value('monthly', _('Monthly'));
+		o.default = 'daily';
+		/* written explicitly, as reload_rules_hour above */
+		o.optional = false;
+		o.rmempty = false;
+
+		o = s.option(form.Value, 'db_url', _('Protocols database URL'),
+			_('Leave empty to use the OpenMPTCProuter server.'));
+		o.placeholder = 'https://files-update.openmptcprouter.com/omr-bypass.db';
+		o.validate = function(section_id, value) {
+			if (value === '' || /^https:\/\/\S+$/.test(value))
+				return true;
+			return _('Must be an https:// URL');
+		};
+
+		o = s.option(form.ListValue, 'asn_update', _('ASN prefixes update'),
+			_('How often the prefixes announced by the ASNs of the bypass rules are fetched again from RIPE, at the hour of the bypassed domains IP refresh.'));
+		o.value('disabled', _('Disabled'));
+		o.value('daily', _('Daily'));
+		o.value('weekly', _('Weekly'));
+		o.value('monthly', _('Monthly'));
+		o.default = 'daily';
+		/* written explicitly, as reload_rules_hour above */
+		o.optional = false;
+		o.rmempty = false;
+
 		/*
 		o = s.option(form.Flag, 'noipv6', _('Disable IPv6 AAAA DNS results for bypassed domains'));
 		o.default = o.disabled;

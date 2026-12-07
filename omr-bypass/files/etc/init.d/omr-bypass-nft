@@ -3,7 +3,7 @@
 
 START=98
 USE_PROCD=1
-EXTRA_COMMANDS="reload_rules bypass_asn"
+EXTRA_COMMANDS="reload_rules bypass_asn update_db"
 
 . /usr/lib/unbound/iptools.sh
 
@@ -607,6 +607,10 @@ _bypass_asns() {
 		sec="${key#firewall.}"; sec="${sec%.loadfile}"
 		[ -s "$_BYPASS_ASN_DIR/$sec" ] || uci -q delete "$key"
 	done
+	# every start and reload fetches the prefixes: omr-schedule's
+	# 032-bypass-asn counts its asn_update period from here
+	uci -q -P /var/state revert omr-bypass.global.asn_lc
+	uci -q -P /var/state set omr-bypass.global.asn_lc="$(date +%s)"
 }
 
 _valid_mac() {
@@ -2676,10 +2680,88 @@ _bypass_asn() {
 	done
 }
 
-# The nightly cron: the prefixes are fetched again by a rules reload. This
-# only queued uci changes nothing ever committed.
+# omr-schedule's 032-bypass-asn (asn_update): the prefixes are fetched again
+# by a rules reload. This only queued uci changes nothing ever committed.
 bypass_asn() {
 	reload_rules
+}
+
+# The nDPI protocol database, fetched again from db_url when omr-schedule's
+# 031-bypass-db says so. A download is only used when it is a database like
+# the shipped one: an error page also comes back as a 200. Hosts and IPs are
+# checked where they are used (_valid_domain, _valid_ip4net...); protocol,
+# category and type names are not, they go into uci, set names and queries.
+update_db() {
+	local dir=/usr/share/omr-bypass tmp=/tmp/omr-bypass-db.$$ url count="" cur ret=0 changed=0
+	url="$(uci -q get omr-bypass.global.db_url)"
+	url="${url:-https://files-update.openmptcprouter.com/omr-bypass.db}"
+	case "$url" in
+		https://*) ;;
+		*)
+			logger -t "omr-bypass" "Database update: '$url' is not an https URL"
+			return 1
+			;;
+	esac
+	exec 8>/var/lock/omr-bypass-db.lock
+	flock -n 8 || return 0
+	rm -f "$tmp" "$tmp.etag"
+	# If-None-Match: an unchanged file is a 304. Not -z: the date of a
+	# database a firmware or a package ships is when it was built, and a
+	# newer file uploaded before that was never fetched.
+	if ! curl -sfL --proto-redir =https --connect-timeout 10 --max-time 120 \
+		--max-filesize 20000000 --etag-compare "$dir/omr-bypass.db.etag" \
+		--etag-save "$tmp.etag" -o "$tmp" "$url"; then
+		rm -f "$tmp" "$tmp.etag"
+		logger -t "omr-bypass" "Database update: download from $url failed"
+		return 1
+	fi
+	if [ -s "$tmp" ] && ! cmp -s "$tmp" "$dir/omr-bypass.db"; then
+		# the number of hosts and IPs, 0 when a table is missing or a name
+		# has an odd character
+		[ "$(sqlite3 -readonly "$tmp" "PRAGMA integrity_check;" 2>/dev/null)" = "ok" ] && \
+			count=$(sqlite3 -readonly "$tmp" "SELECT CASE WHEN
+				(SELECT count(*) FROM PROTOMETA WHERE category GLOB '*[^A-Za-z0-9_-]*' OR type GLOB '*[^A-Za-z0-9_-]*')
+				+ (SELECT count(*) FROM (SELECT proto FROM HOSTPROTO UNION SELECT proto FROM IPPROTO UNION SELECT proto FROM PROTOMETA)
+					WHERE proto = '' OR proto GLOB '*[^A-Za-z0-9_.-]*') = 0
+				THEN (SELECT count(*) FROM HOSTPROTO) + (SELECT count(*) FROM IPPROTO) ELSE 0 END;" 2>/dev/null)
+		cur=$(sqlite3 -readonly "$dir/omr-bypass.db" "SELECT (SELECT count(*) FROM HOSTPROTO) + (SELECT count(*) FROM IPPROTO);" 2>/dev/null)
+		case "$count" in ""|*[!0-9]*) count=0 ;; esac
+		case "$cur" in ""|*[!0-9]*) cur=0 ;; esac
+		# and not less than half of the current database: a truncated export
+		if [ "$count" -eq 0 ] || [ "$count" -lt "$((cur / 2))" ]; then
+			logger -t "omr-bypass" "Database update: the file from $url is not a valid database, kept the current one"
+			ret=1
+		elif cp "$tmp" "$dir/omr-bypass.db.new" && mv "$dir/omr-bypass.db.new" "$dir/omr-bypass.db"; then
+			# what LuCI and the category rules read, as script/update_ndpi_db.sh makes it
+			sqlite3 -readonly "$dir/omr-bypass.db" "SELECT DISTINCT proto FROM HOSTPROTO UNION SELECT DISTINCT proto FROM IPPROTO ORDER BY proto;" > "$dir/omr-bypass-proto.lst.new" && \
+				mv "$dir/omr-bypass-proto.lst.new" "$dir/omr-bypass-proto.lst"
+			sqlite3 -readonly -json "$dir/omr-bypass.db" "
+				SELECT p.proto, COALESCE(m.category, '') AS category, COALESCE(m.type, '') AS type
+				FROM (SELECT DISTINCT proto FROM HOSTPROTO UNION SELECT DISTINCT proto FROM IPPROTO) p
+				LEFT JOIN PROTOMETA m ON m.proto = p.proto
+				ORDER BY p.proto;" > "$dir/omr-bypass-proto.json.new" && \
+				mv "$dir/omr-bypass-proto.json.new" "$dir/omr-bypass-proto.json"
+			logger -t "omr-bypass" "Database update: new database from $url ($count hosts and IPs)"
+			changed=1
+		else
+			rm -f "$tmp" "$tmp.etag" "$dir/omr-bypass.db.new"
+			return 1
+		fi
+	fi
+	# the ETag of what was checked, a refused file too: it is not fetched
+	# and refused again every hour until it changes on the server
+	[ ! -e "$tmp.etag" ] || cmp -s "$tmp.etag" "$dir/omr-bypass.db.etag" || cp "$tmp.etag" "$dir/omr-bypass.db.etag"
+	rm -f "$tmp" "$tmp.etag"
+	[ "$ret" = "0" ] || return "$ret"
+	uci -q -P /var/state revert omr-bypass.global.db_lc
+	uci -q -P /var/state set omr-bypass.global.db_lc="$(date +%s)"
+	if [ "$changed" = "1" ]; then
+		# a daemon the reload starts would keep the lock
+		exec 8>&-
+		# only rules on protocols or categories read it
+		uci -q show omr-bypass | grep -q '=dpis$\|=categories$' && reload_rules
+	fi
+	return 0
 }
 
 _bypass_omr_server() {

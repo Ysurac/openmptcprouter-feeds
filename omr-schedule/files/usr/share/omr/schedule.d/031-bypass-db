@@ -1,0 +1,25 @@
+#!/bin/sh
+
+[ ! -e /etc/init.d/omr-bypass ] && exit 0
+# omr-bypass's nDPI protocol database is fetched again every db_update
+# (omr-bypass update_db). The times are runtime state: after a reboot the
+# file is checked once more, and an unchanged one is a 304, no flash write.
+case "$(uci -q get omr-bypass.global.db_update)" in
+	disabled) exit 0 ;;
+	weekly) _bypass_db_every=604800 ;;
+	monthly) _bypass_db_every=2592000 ;;
+	*) _bypass_db_every=86400 ;;
+esac
+_bypass_db_now=$(date +%s)
+_bypass_db_lc=$(uci -q -P /var/state get omr-bypass.global.db_lc)
+_bypass_db_try=$(uci -q -P /var/state get omr-bypass.global.db_try)
+# a failed update (no WAN up yet at boot, server down) is tried again after
+# an hour, not after a whole period
+if [ $((_bypass_db_now - ${_bypass_db_lc:-0})) -ge "$_bypass_db_every" ] && \
+	[ $((_bypass_db_now - ${_bypass_db_try:-0})) -ge 3600 ]; then
+	uci -q -P /var/state revert omr-bypass.global.db_try
+	uci -q -P /var/state set omr-bypass.global.db_try="$_bypass_db_now"
+	_log "Update the OMR-ByPass protocols database"
+	# in the background: a slow download does not hold up the other parts
+	/etc/init.d/omr-bypass update_db >/dev/null 2>&1 &
+fi
