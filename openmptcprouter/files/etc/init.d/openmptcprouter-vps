@@ -699,22 +699,25 @@ _set_mqvpn_vps() {
 	fi
 }
 
+# _set_wireguard_vps [amneziawg]: WireGuard's peers to the server's wg0, or
+# AmneziaWG's (10.255.245.0/24) to its awg0
 _set_wireguard_vps() {
-	local enabled port key
+	local enabled port key wgproto="${1:-wireguard}" wgnet="10.255.247"
+	[ "$wgproto" = "amneziawg" ] && wgnet="10.255.245"
 	ipskey=""
 	# Only the tunnels mptcpovervpn makes to the VPS (wg<wan>, a
 	# 10.255.247.x address, its public key kept next to the private one):
 	# one the user made in LuCI has no public_key option, and its empty
 	# key made the VPS refuse the whole list, those peers with it
 	_get_wg_ipskey() {
-		local interface=$1 addr endpoint
+		local interface=$1 addr endpoint psk peer
 		proto=$(uci -q get network.${interface}.proto)
-		if [ "$proto" = "wireguard" ]; then
+		if [ "$proto" = "$wgproto" ]; then
 			ip=""
 			for addr in $(uci -q get network.${interface}.addresses); do
 				case "${addr%%/*}" in
-					10.255.247.|10.255.247.*[!0-9]*) ;;
-					10.255.247.*) ip="${addr%%/*}"; break ;;
+					"$wgnet".|"$wgnet".*[!0-9]*) ;;
+					"$wgnet".*) ip="${addr%%/*}"; break ;;
 				esac
 			done
 			key="$(uci -q get network.${interface}.public_key)"
@@ -727,18 +730,22 @@ _set_wireguard_vps() {
 			# server's VPN is 10.255.247.0/24, so its address alone doesn't
 			# tell, and this server refused the list when another user of
 			# it had that address
-			endpoint="$(uci -q get network.@wireguard_${interface}[0].endpoint_host)"
+			endpoint="$(uci -q get network.@${wgproto}_${interface}[0].endpoint_host)"
 			if [ -n "$endpoint" ]; then
 				case " $(uci -q get openmptcprouter.${servername}.ip) " in
 					*" $endpoint "*) ;;
 					*) return 0 ;;
 				esac
 			fi
-			if [ -z "$ipskey" ]; then
-				ipskey='{"ip": "'$ip'", "key": "'$key'"}'
-			else
-				ipskey=$ipskey',{"ip": "'$ip'", "key": "'$key'"}'
-			fi
+			# The peer's preshared key, set by mptcpovervpn only when this
+			# server takes one: sent so both ends hold the same
+			psk="$(uci -q get network.@${wgproto}_${interface}[0].preshared_key)"
+			case "$psk" in
+				*[!A-Za-z0-9+/=]*) psk="" ;;
+			esac
+			peer='{"ip": "'$ip'", "key": "'$key'"'
+			[ "${#psk}" = 44 ] && peer=$peer', "psk": "'$psk'"'
+			ipskey="${ipskey:+$ipskey,}$peer}"
 		fi
 	}
 	config_load network
@@ -746,7 +753,7 @@ _set_wireguard_vps() {
 	local settings
 	if [ -n "$ipskey" ]; then
 		settings='{"peers": ['$ipskey']}'
-		echo $(_set_json "wireguard" "$settings")
+		echo $(_set_json "$wgproto" "$settings")
 	else
 		echo 1
 	fi
@@ -791,7 +798,7 @@ set_wireguard() {
 	fi
 	[ -n "$vps_config" ] || return 1
 	[ "$(echo "$vps_config" | jsonfilter -q -e '@.user.permission')" = "ro" ] && return 0
-	[ -n "$(_set_wireguard_vps)" ] || {
+	[ -n "$(_set_wireguard_vps)" ] && [ -n "$(_set_wireguard_vps amneziawg)" ] || {
 		logger -t "OMR-VPS" "WireGuard peers not set on server ${servername}, sent again at its next sync"
 		return 1
 	}
@@ -803,15 +810,63 @@ set_wireguard() {
 # tunnels re-pointed at it on failover had an empty peer key. Returns 0 when
 # the key changed.
 _set_wgkey_from_vps() {
-	local wgkey
+	local wgkey changed=1
 	wgkey="$(echo "$vps_config" | jsonfilter -q -e '@.wireguard.key')"
 	# a WireGuard key is 32 bytes in base64: 44 characters
 	case "$wgkey" in
 		*[!A-Za-z0-9+/=]*) return 1 ;;
 	esac
 	[ "${#wgkey}" = 44 ] || return 1
-	[ "$(uci -q get openmptcprouter.${servername}.wgkey)" != "$wgkey" ] || return 1
+	_set_psk_from_vps wgpsk '@.wireguard.psk' && changed=0
+	[ "$(uci -q get openmptcprouter.${servername}.wgkey)" != "$wgkey" ] || return $changed
 	uci -q set openmptcprouter.${servername}.wgkey="$wgkey"
+}
+
+# _set_psk_from_vps <option> <json path>: whether the server takes a
+# preshared key for its peers (/config's psk). mptcpovervpn gives the peer
+# one only then: an older server ignores it, and keys that differ keep the
+# tunnel down. Returns 0 when it changed.
+_set_psk_from_vps() {
+	local psk=""
+	[ "$(echo "$vps_config" | jsonfilter -q -e "$2")" = "true" ] && psk=1
+	[ "$(uci -q get openmptcprouter.${servername}.$1)" != "$psk" ] || return 1
+	if [ -n "$psk" ]; then
+		uci -q set openmptcprouter.${servername}.$1=1
+	else
+		uci -q delete openmptcprouter.${servername}.$1
+	fi
+}
+
+# The server's AmneziaWG key and obfuscation settings, which the tunnels
+# must use as they are. Returns 0 when one of them changed.
+_set_awg_from_vps() {
+	local key opt val changed=1
+	key="$(echo "$vps_config" | jsonfilter -q -e '@.amneziawg.key')"
+	case "$key" in
+		*[!A-Za-z0-9+/=]*) return 1 ;;
+	esac
+	[ "${#key}" = 44 ] || return 1
+	if [ "$(uci -q get openmptcprouter.${servername}.awgkey)" != "$key" ]; then
+		uci -q set openmptcprouter.${servername}.awgkey="$key"
+		changed=0
+	fi
+	for opt in jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5; do
+		val="$(echo "$vps_config" | jsonfilter -q -e "@.amneziawg.${opt}")"
+		# numbers, a range (H1-H4) or the <b 0x..><r 16>... tags of I1-I5:
+		# no quote or line break, they go into a uci batch and an awg config
+		case "$val" in
+			*[!A-Za-z0-9\ \<\>.-]*) val="" ;;
+		esac
+		[ "$(uci -q get openmptcprouter.${servername}.awg_${opt})" = "$val" ] && continue
+		if [ -n "$val" ]; then
+			uci -q set openmptcprouter.${servername}.awg_${opt}="$val"
+		else
+			uci -q delete openmptcprouter.${servername}.awg_${opt}
+		fi
+		changed=0
+	done
+	_set_psk_from_vps awgpsk '@.amneziawg.psk' && changed=0
+	return $changed
 }
 
 # get_openvpn_key <server>: rc.common passes the server as $1 (it read $2, always
@@ -825,7 +880,10 @@ get_openvpn_key() {
 	[ -z "$vps_config" ] && return
 	# omr-tracker-server calls this when it makes the server current, just
 	# before it restarts mptcpovervpn
-	_set_wgkey_from_vps && uci -q commit openmptcprouter
+	local keys_changed=""
+	_set_wgkey_from_vps && keys_changed=1
+	_set_awg_from_vps && keys_changed=1
+	[ -n "$keys_changed" ] && uci -q commit openmptcprouter
 	openvpn_client_key="$(echo "$vps_config" | jsonfilter -q -e '@.openvpn.client_key')"
 	[ -n "$openvpn_client_key" ] && {
 		# 0600, also for a key written 0644 by an older version
@@ -4832,6 +4890,7 @@ _config_service() {
 	_vps_reboot_check
 	# every server's, not only the config server's (start_service commits)
 	_set_wgkey_from_vps && wgkey_changed=1
+	_set_awg_from_vps && wgkey_changed=1
 	user_permission="$(echo "$vps_config" | jsonfilter -q -e '@.user.permission')"
 	[ "$(uci -q get openmptcprouter.${servername}.get_config)" = "1" ] && _is_config_server "$servername" && {
 		_set_config_from_vps
@@ -4886,6 +4945,7 @@ _config_service() {
 		[ -n "$(uci -q get softethervpn.openmptcprouter)" ] && [ -z "$(_set_softethervpn_vps)" ] && error=1
 		_set_vps_firewall
 		[ -n "$(uci -q show network | grep wireguard)" ] && [ -z "$(_set_wireguard_vps)" ] && error=1
+		[ -n "$(uci -q show network | grep amneziawg)" ] && [ -z "$(_set_wireguard_vps amneziawg)" ] && error=1
 	fi
 	_backup_list
 	redirect_port="0"
@@ -5049,7 +5109,7 @@ start_service() {
 	# VPS) only reaches the WireGuard peers of MPTCP over VPN when
 	# mptcpovervpn runs: they had none until the next network change.
 	# In the background: it reloads the network.
-	[ -n "$wgkey_changed" ] && [ "$(uci -q get openmptcprouter.settings.mptcpovervpn)" = "wireguard" ] && \
+	[ -n "$wgkey_changed" ] && case "$(uci -q get openmptcprouter.settings.mptcpovervpn)" in wireguard|amneziawg) true ;; *) false ;; esac && \
 		( /etc/init.d/mptcpovervpn restart >/dev/null 2>&1 </dev/null & )
 	# [s]: the grep matched itself, so it was never restarted. Only with a
 	# package list left to reinstall.

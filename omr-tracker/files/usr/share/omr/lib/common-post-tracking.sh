@@ -334,7 +334,7 @@ _omr_get_multipath_config_var() {
 		_omr_uci_get_var mptcp_over_vpn "openmptcprouter.settings.mptcpovervpn"
 		if [ "$mptcp_over_vpn" = "openvpn" ]; then
 			_omr_uci_get_var config "openmptcprouter.ovpn${interface}.multipath"
-		elif [ "$mptcp_over_vpn" = "wireguard" ]; then
+		elif [ "$mptcp_over_vpn" = "wireguard" ] || [ "$mptcp_over_vpn" = "amneziawg" ]; then
 			_omr_uci_get_var config "openmptcprouter.wg${interface}.multipath"
 		fi
 		[ -z "$config" ] && config="off"

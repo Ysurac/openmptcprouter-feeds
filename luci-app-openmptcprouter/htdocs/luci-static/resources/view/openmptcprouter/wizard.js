@@ -264,7 +264,8 @@ return view.extend({
 		uci.load('mqvpn').catch(function(){}),
 		fileExists('/usr/sbin/mqvpn'),
 		uci.load('omr-tracker').catch(function(){}),
-		uci.load('unbound').catch(function(){})
+		uci.load('unbound').catch(function(){}),
+		fileExists('/usr/bin/awg')
 		]);
 	},
 
@@ -278,7 +279,8 @@ return view.extend({
 			sqm: (data[29]||'').trim() === '1',
 			qos: (data[30]||'').trim() === '1',
 			aes: (data[31]||'').trim() === '1',
-			mqvpn: data[36]
+			mqvpn: data[36],
+			awg: data[39]
 		};
 		var ttyUSB = (data[32]||'').trim().split('\n').filter(Boolean);
 		var ttyCdc = (data[33]||'').trim().split('\n').filter(Boolean);
@@ -975,6 +977,7 @@ return view.extend({
 		o.depends('_show_adv', '1');
 		if (has.openvpn) o.value('openvpn', 'OpenVPN');
 		if (has.wg)      o.value('wireguard', 'WireGuard');
+		if (has.awg)     o.value('amneziawg', 'AmneziaWG');
 		/* see the proxy above */
 		addCurrentChoices(o, ['settings'], function() { return uci.get('openmptcprouter', 'settings', 'mptcpovervpn'); });
 		o.default = 'wireguard';

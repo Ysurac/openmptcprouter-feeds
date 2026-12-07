@@ -2,6 +2,8 @@
 # Copyright (C) 2019 - 2021 Ycarus (Yannick Chabanois) <ycarus@zugaina.org> for OpenMPTCProuter
 # Released under GPL 3. See LICENSE for the full terms.
 
+AWG_OPTS="jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5"
+
 {
 	START=99
 	STOP=10
@@ -10,7 +12,11 @@
 
 wireguard_restart() {
 	local interface=$1
-	if [ "$(uci -q get network.${interface}.proto)" = "wireguard" ] && [ -n "$(uci -q get network.${interface}.fwmark)" ]; then
+	case "$(uci -q get network.${interface}.proto)" in
+		wireguard|amneziawg) ;;
+		*) return ;;
+	esac
+	if [ -n "$(uci -q get network.${interface}.fwmark)" ]; then
 		ifdown ${interface}
 		ifup ${interface}
 	fi
@@ -20,7 +26,8 @@ _getremoteip() {
 	[ "$(uci -q -P /var/state get openmptcprouter.$1.current)" = "1" ] && {
 		remoteserver=$1
 		remoteip=$(uci -q get openmptcprouter.$1.ip | awk '{print $1}')
-		wg_server_key=$(uci -q get openmptcprouter.$1.wgkey)
+		wg_server_key=$(uci -q get openmptcprouter.$1.$wg_keyopt)
+		wg_server_psk=$(uci -q get openmptcprouter.$1.$wg_pskopt)
 	}
 }
 
@@ -31,7 +38,8 @@ _getmasterip() {
 	[ -z "$remoteip" ] && [ "$(uci -q get "openmptcprouter.$1.master")" = "1" ] && {
 		remoteserver=$1
 		remoteip=$(uci -q get "openmptcprouter.$1.ip" | awk '{print $1}')
-		wg_server_key=$(uci -q get "openmptcprouter.$1.wgkey")
+		wg_server_key=$(uci -q get "openmptcprouter.$1.$wg_keyopt")
+		wg_server_psk=$(uci -q get "openmptcprouter.$1.$wg_pskopt")
 	}
 }
 
@@ -39,6 +47,7 @@ _getserverip() {
 	remoteip=""
 	remoteserver=""
 	wg_server_key=""
+	wg_server_psk=""
 	config_load openmptcprouter
 	config_foreach _getremoteip server
 	[ -n "$remoteip" ] || config_foreach _getmasterip server
@@ -47,7 +56,39 @@ _getserverip() {
 # The peer is the server's WireGuard key: a backup's is only known once
 # openmptcprouter-vps fetched it, after the tunnel was pointed at it
 _wg_peer_key_outdated() {
-	[ -n "$wg_server_key" ] && [ "$(uci -q get network.@wireguard_wg$1[0].public_key)" != "$wg_server_key" ]
+	[ -n "$wg_server_key" ] && [ "$(uci -q get network.@${vpn}_wg$1[0].public_key)" != "$wg_server_key" ]
+}
+
+# The peer has the tunnel's preshared key exactly when the server takes one
+# (openmptcprouter-vps sends it there): X25519 alone gives a recorded
+# session to a future quantum computer. Without, an older server never
+# learns the key and the tunnel stays down.
+_wg_peer_psk_outdated() {
+	local psk=""
+	if [ "$wg_server_psk" = "1" ]; then
+		psk="$(uci -q get network.wg$1.preshared_key)"
+		[ "${#psk}" = 44 ] || return 0
+	fi
+	[ "$(uci -q get network.@${vpn}_wg$1[0].preshared_key)" != "$psk" ]
+}
+
+# AmneziaWG's obfuscation settings are the server's (S1-S4 and H1-H4 must
+# match it): "set" lines for wg<wan>, from the server in use
+_awg_params() {
+	local opt
+	[ "$vpn" = "amneziawg" ] || return 0
+	for opt in $AWG_OPTS; do
+		echo "set network.wg$1.awg_${opt}='$(uci -q get "openmptcprouter.${remoteserver}.awg_${opt}")'"
+	done
+}
+
+_awg_params_outdated() {
+	local opt
+	[ "$vpn" = "amneziawg" ] || return 1
+	for opt in $AWG_OPTS; do
+		[ "$(uci -q get "network.wg$1.awg_${opt}")" = "$(uci -q get "openmptcprouter.${remoteserver}.awg_${opt}")" ] || return 0
+	done
+	return 1
 }
 
 # _tunnel_gone <tunnel interface>: before its network section is deleted.
@@ -104,6 +145,7 @@ mptcp_over_vpn() {
 				delete network.ovpn${interface}
 				delete network.wg${interface}
 				delete network.@wireguard_wg${interface}[0]
+				delete network.@amneziawg_wg${interface}[0]
 				delete openvpn.${interface}
 				commit openvpn
 				delete openmptcprouter.${interface}
@@ -176,7 +218,7 @@ mptcp_over_vpn() {
 					commit firewall
 				EOF
 			need_reload=1
-		elif ([ "$(uci -q get network.wg${interface})" = "" ] || [ "$(uci -q get network.@wireguard_wg${interface}[0].endpoint_host)" != "$remoteip" ] || _wg_peer_key_outdated "$interface") && [ "$vpn" = "wireguard" ]; then
+		elif [ "$vpn" != "openvpn" ] && { [ "$(uci -q get network.wg${interface}.proto)" != "$vpn" ] || [ "$(uci -q get network.@${vpn}_wg${interface}[0].endpoint_host)" != "$remoteip" ] || _wg_peer_key_outdated "$interface" || _wg_peer_psk_outdated "$interface" || _awg_params_outdated "$interface"; }; then
 			logger -t "MPTCPoverVPN" "Enable MPTCP over VPN for ${interface}"
 			id=$(uci -q get network.${interface}.metric)
 			metric=$(uci -q get network.${interface}.metric)
@@ -189,12 +231,20 @@ mptcp_over_vpn() {
 			private_key=$(uci -q get network.wg${interface}.private_key)
 			public_key=$(uci -q get network.wg${interface}.public_key)
 			if [ "${#private_key}" != 44 ] || [ "${#public_key}" != 44 ]; then
-				private_key=$(wg genkey | tr -d "\n")
-				public_key=$(echo $private_key | wg pubkey | tr -d "\n")
+				private_key=$($wg_bin genkey | tr -d "\n")
+				public_key=$(echo $private_key | $wg_bin pubkey | tr -d "\n")
 			fi
-			# One peer section: "add" on each change of server piled them up
-			while [ -n "$(uci -q get network.@wireguard_wg${interface}[0])" ]; do
-				uci -q delete network.@wireguard_wg${interface}[0] || break
+			# Kept the same way, each server gets it with the public key
+			preshared_key=$(uci -q get network.wg${interface}.preshared_key)
+			[ "${#preshared_key}" = 44 ] || preshared_key=$($wg_bin genpsk | tr -d "\n")
+			peer_psk=""
+			[ "$wg_server_psk" = "1" ] && peer_psk="$preshared_key"
+			# One peer section: "add" on each change of server piled them up.
+			# The other variant's too, after a switch between the two.
+			for peer in wireguard_wg${interface} amneziawg_wg${interface}; do
+				while [ -n "$(uci -q get network.@${peer}[0])" ]; do
+					uci -q delete network.@${peer}[0] || break
+				done
 			done
 			uci -q batch <<-EOF >/dev/null
 				delete network.ovpn${interface}
@@ -210,25 +260,28 @@ mptcp_over_vpn() {
 				uci -q batch <<-EOF >/dev/null
 					set network.wg${interface}=interface
 					set network.wg${interface}.nohostroute='1'
-					set network.wg${interface}.proto='wireguard'
+					set network.wg${interface}.proto="${vpn}"
 					set network.wg${interface}.fwmark="0x539${metric}"
 					del_list network.wg${interface}.addresses
-					add_list network.wg${interface}.addresses='10.255.247.${metric}/24'
+					add_list network.wg${interface}.addresses="${wg_net}.${metric}/24"
 					set network.wg${interface}.private_key="${private_key}"
-					set network.wg${interface}.gateway="10.255.247.1"
+					set network.wg${interface}.gateway="${wg_net}.1"
 					set network.wg${interface}.public_key="${public_key}"
+					set network.wg${interface}.preshared_key="${preshared_key}"
 					set network.wg${interface}.multipath="${multipath}"
 					set network.wg${interface}.mtu="1280"
 					set network.${interface}.multipath='off'
-					add network wireguard_wg${interface}
-					set network.@wireguard_wg${interface}[0]=wireguard_wg${interface}
-					set network.@wireguard_wg${interface}[0].description="Wireguard on ${interface}"
-					set network.@wireguard_wg${interface}[0].endpoint_host="${remoteip}"
-					set network.@wireguard_wg${interface}[0].endpoint_port="65311"
-					set network.@wireguard_wg${interface}[0].persistent_keepalive="28"
-					del_list network.@wireguard_wg${interface}[0].allowed_ips
-					add_list network.@wireguard_wg${interface}[0].allowed_ips="0.0.0.0/0"
-					set network.@wireguard_wg${interface}[0].public_key="${wg_server_key}"
+					$(_awg_params "$interface")
+					add network ${vpn}_wg${interface}
+					set network.@${vpn}_wg${interface}[0]=${vpn}_wg${interface}
+					set network.@${vpn}_wg${interface}[0].description="${vpn} on ${interface}"
+					set network.@${vpn}_wg${interface}[0].endpoint_host="${remoteip}"
+					set network.@${vpn}_wg${interface}[0].endpoint_port="${wg_port}"
+					set network.@${vpn}_wg${interface}[0].persistent_keepalive="28"
+					del_list network.@${vpn}_wg${interface}[0].allowed_ips
+					add_list network.@${vpn}_wg${interface}[0].allowed_ips="0.0.0.0/0"
+					set network.@${vpn}_wg${interface}[0].public_key="${wg_server_key}"
+					set network.@${vpn}_wg${interface}[0].preshared_key="${peer_psk}"
 					commit network
 					set openmptcprouter.${interface}.multipath="off"
 					set openmptcprouter.${interface}.multipathvpn="1"
@@ -270,6 +323,7 @@ mptcp_over_vpn() {
 		uci -q batch <<-EOF >/dev/null
 			delete network.wg${interface}
 			delete network.@wireguard_wg${interface}[0]
+			delete network.@amneziawg_wg${interface}[0]
 			delete network.ovpn${interface}
 			delete openvpn.${interface}
 			commit openvpn
@@ -293,6 +347,7 @@ mptcp_over_vpn() {
 			uci -q batch <<-EOF >/dev/null
 				delete network.${interface}
 				delete network.@wireguard_${interface}[0]
+				delete network.@amneziawg_${interface}[0]
 				delete openvpn.${intf}
 				commit openvpn
 				delete openmptcprouter.${intf}
@@ -328,7 +383,7 @@ mptcp_over_vpn_restore() {
 	done
 	vpnhosts=" $(uci -q get glorytun.vpn.host) $(uci -q get glorytun-udp.vpn.host) $(uci -q get openvpn.omr.remote) "
 	case "$vpnhosts" in
-		*" 10.255.250.1 "*|*" 10.255.247.1 "*)
+		*" 10.255.250.1 "*|*" 10.255.247.1 "*|*" 10.255.245.1 "*)
 			remoteip=""
 			config_load openmptcprouter
 			config_foreach _getremoteip server
@@ -337,11 +392,11 @@ mptcp_over_vpn_restore() {
 			if [ -n "$remoteip" ]; then
 				for vpnhost in glorytun.vpn.host glorytun-udp.vpn.host; do
 					case "$(uci -q get $vpnhost)" in
-						10.255.250.1|10.255.247.1) uci -q set $vpnhost="$remoteip" ;;
+						10.255.250.1|10.255.247.1|10.255.245.1) uci -q set $vpnhost="$remoteip" ;;
 					esac
 				done
 				case " $(uci -q get openvpn.omr.remote) " in
-					*" 10.255.250.1 "*|*" 10.255.247.1 "*)
+					*" 10.255.250.1 "*|*" 10.255.247.1 "*|*" 10.255.245.1 "*)
 						uci -q batch <<-EOF >/dev/null
 							delete openvpn.omr.remote
 							add_list openvpn.omr.remote="$remoteip"
@@ -390,6 +445,12 @@ start_service()
 	wg_peers_server=""
 	vpn="$(uci -q get openmptcprouter.settings.mptcpovervpn)"
 	[ -z "$vpn" ] && vpn="openvpn"
+	# AmneziaWG is the server's awg0: a VPN of its own next to WireGuard's wg0
+	if [ "$vpn" = "amneziawg" ]; then
+		wg_net="10.255.245" wg_port="65313" wg_keyopt="awgkey" wg_pskopt="awgpsk" wg_bin="awg"
+	else
+		wg_net="10.255.247" wg_port="65311" wg_keyopt="wgkey" wg_pskopt="wgpsk" wg_bin="wg"
+	fi
 	config_load openmptcprouter
 	config_foreach mptcp_over_vpn interface
 	if [ "$nbintf" = "$nbintfvpn" ] &&  [ "$nbintf" != "0" ] && [ "$nbintfvpn" != "0" ]; then
@@ -434,10 +495,10 @@ start_service()
 				EOF
 			fi
 			uci -q batch <<-EOF >/dev/null
-				set glorytun.vpn.host='10.255.247.1'
-				set glorytun-udp.vpn.host='10.255.247.1'
+				set glorytun.vpn.host='${wg_net}.1'
+				set glorytun-udp.vpn.host='${wg_net}.1'
 				del openvpn.omr.remote
-				set openvpn.omr.remote='10.255.247.1'
+				set openvpn.omr.remote='${wg_net}.1'
 				commit glorytun
 				commit glorytun-udp
 				commit openvpn
@@ -469,7 +530,7 @@ start_service()
 				set shadowsocks-libev.mptcpovervpn.server_port="$(uci -q get shadowsocks-libev.sss0.server_port)"
 				set shadowsocks-libev.mptcpovervpn.key="$(uci -q get shadowsocks-libev.sss0.key)"
 				set shadowsocks-libev.mptcpovervpn.method="$(uci -q get shadowsocks-libev.sss0.method)"
-				set shadowsocks-libev.mptcpovervpn.server="10.255.247.1"
+				set shadowsocks-libev.mptcpovervpn.server="${wg_net}.1"
 				set shadowsocks-libev.mptcpovervpn.disabled='0'
 			EOF
 		fi
@@ -511,7 +572,7 @@ start_service()
 				set shadowsocks-rust.mptcpovervpn.server_port="$(uci -q get shadowsocks-rust.sss0.server_port)"
 				set shadowsocks-rust.mptcpovervpn.password="$(uci -q get shadowsocks-rust.sss0.password)"
 				set shadowsocks-rust.mptcpovervpn.method="$(uci -q get shadowsocks-rust.sss0.method)"
-				set shadowsocks-rust.mptcpovervpn.server="10.255.247.1"
+				set shadowsocks-rust.mptcpovervpn.server="${wg_net}.1"
 				set shadowsocks-rust.mptcpovervpn.disabled='0'
 			EOF
 		fi
