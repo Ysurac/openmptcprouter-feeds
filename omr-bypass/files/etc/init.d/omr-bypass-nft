@@ -898,6 +898,22 @@ _reply_finish() {
 	[ -n "$markset" ] && cat >> "$_reply_nft_out" <<-EOF
 		ct direction reply ${notstored}meta mark { $markset } counter meta mark set 0x0 comment "omr_bypass_reply_unhijack"
 	EOF
+	# LAN to LAN: the fwmark rules (priority 1) come before the tables of
+	# the directly connected networks, so a MAC/IP/port bypass sent the
+	# traffic of its client to another VLAN out of a WAN (issue #4436).
+	# fib without "mark" is the route the packet would take unmarked.
+	local zone dev landevs=""
+	for zone in $(_get_firewall_zones); do
+		for dev in $(fw4 -q zone "$zone" 2>/dev/null); do
+			# a wildcard or odd name would fail the whole transaction
+			case "$dev" in *[!A-Za-z0-9._@-]*) continue ;; esac
+			case ", $landevs, " in *", \"$dev\", "*) continue ;; esac
+			landevs="${landevs:+$landevs, }\"$dev\""
+		done
+	done
+	[ -n "$landevs" ] && cat >> "$_reply_nft_out" <<-EOF
+		meta mark { $markset } fib daddr oifname { $landevs } counter meta mark set 0x0 comment "omr_bypass_lan_dest"
+	EOF
 	cat >> "$_reply_nft_out" <<-'EOF'
 		}
 		}
