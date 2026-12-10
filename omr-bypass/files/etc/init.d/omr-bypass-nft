@@ -1858,16 +1858,11 @@ _bypass_proto_core() {
 	local noipv6=$7
 	local family=$8
 	[ -z "$proto" ] && return
-	# The static IP list, unless nDPId detects the protocol's addresses: it
-	# is not running, or it never handles "none" rules. The kernel nDPI
-	# match (/proc/net/xt_ndpi) marks nothing under fw4, so it does not
-	# count: with it, ndpi=1 left a rule with its domains only.
-	# Only a rule with "Enable ndpi" saved ticked leaves the list out: one
-	# without the option (older LuCI, the CLI, the 41_omr-bypass migration)
-	# keeps it, as before, with nDPId's detections added on top.
-	local static=1
-	[ "$_omr_ndpi" != "0" ] && [ "$ndpi" = "1" ] && [ "$vpn" != "1" ] && \
-		[ "${_omr_ndpid:-0}" = "1" ] && [ "$intf" != "none" ] && static=""
+	# The static IP list always, nDPId's detections are added on top: nDPId
+	# only knows a flow after its first data packet, when the SYN has
+	# already been redirected to the proxy. The list is nDPI's own IP
+	# table, so it marks what nDPI would classify by address anyway, and
+	# the first connection to a listed address bypasses too.
 	# A protocol of omr-bypass's own ("proto" sections: m6replay, mycanal...)
 	# has its domains and addresses there, not in the database. Only the
 	# kernel nDPI match ever read them, and only for interface rules.
@@ -1882,32 +1877,30 @@ _bypass_proto_core() {
 			;;
 	esac
 	if [ "$intf" = "none" ]; then
-		if [ -n "$static" ]; then
-			local ALLIPS
-			ALLIPS="$(sqlite3 /usr/share/omr-bypass/omr-bypass.db "select ip from ipproto where proto=\"$proto\";" ".exit") $cips"
-			for ip in $ALLIPS; do
-				valid_ip4=""
-				valid_ip6=""
-				if _valid_ip4net "$ip"; then
-					valid_ip4=$(valid_subnet4 "$ip")
-				elif _valid_ip6net "$ip"; then
-					valid_ip6=$(valid_subnet6 "$ip")
-				fi
-				[ "$family" = "ipv6" ] && valid_ip4=""
-				[ "$family" = "ipv4" ] && valid_ip6=""
-				if [ "$valid_ip4" = "ok" ]; then
-					_omr_defer _uci_add_list_unique firewall.omr_dst_bypass_none_4.entry "$ip"
-					for zone in $(_get_firewall_zones); do
-						echo "set firewall.omr_dst_bypass_none_dstip_4_${zone}.enabled='1'" >> "$_fw_uci_batch"
-					done
-				elif [ "$valid_ip6" = "ok" ] && [ "$disableipv6" = "0" ]; then
-					_omr_defer _uci_add_list_unique firewall.omr_dst_bypass_none_6.entry "$ip"
-					for zone in $(_get_firewall_zones); do
-						echo "set firewall.omr_dst_bypass_none_dstip_6_${zone}.enabled='1'" >> "$_fw_uci_batch"
-					done
-				fi
-			done
-		fi
+		local ALLIPS
+		ALLIPS="$(sqlite3 /usr/share/omr-bypass/omr-bypass.db "select ip from ipproto where proto=\"$proto\";" ".exit") $cips"
+		for ip in $ALLIPS; do
+			valid_ip4=""
+			valid_ip6=""
+			if _valid_ip4net "$ip"; then
+				valid_ip4=$(valid_subnet4 "$ip")
+			elif _valid_ip6net "$ip"; then
+				valid_ip6=$(valid_subnet6 "$ip")
+			fi
+			[ "$family" = "ipv6" ] && valid_ip4=""
+			[ "$family" = "ipv4" ] && valid_ip6=""
+			if [ "$valid_ip4" = "ok" ]; then
+				_omr_defer _uci_add_list_unique firewall.omr_dst_bypass_none_4.entry "$ip"
+				for zone in $(_get_firewall_zones); do
+					echo "set firewall.omr_dst_bypass_none_dstip_4_${zone}.enabled='1'" >> "$_fw_uci_batch"
+				done
+			elif [ "$valid_ip6" = "ok" ] && [ "$disableipv6" = "0" ]; then
+				_omr_defer _uci_add_list_unique firewall.omr_dst_bypass_none_6.entry "$ip"
+				for zone in $(_get_firewall_zones); do
+					echo "set firewall.omr_dst_bypass_none_dstip_6_${zone}.enabled='1'" >> "$_fw_uci_batch"
+				done
+			fi
+		done
 		local domains
 		domains="$(sqlite3 /usr/share/omr-bypass/omr-bypass.db "select host from hostproto where proto='"$proto"';" ".exit") $cdomains"
 		for domain in $domains; do
@@ -1915,89 +1908,87 @@ _bypass_proto_core() {
 		done
 		return
 	fi
-	if [ -n "$static" ]; then
-		ALLIPS="$(sqlite3 /usr/share/omr-bypass/omr-bypass.db "select ip from ipproto where proto=\"$proto\";" ".exit") $cips"
-		if [ -n "${ALLIPS# }" ]; then
-			local _psec
-			_proto_section_id _psec "$proto"
-			cat >> "$_fw_uci_batch" <<-EOF
-				set firewall.bypass_${_psec}=ipset
-				set firewall.bypass_${_psec}.name="bypass_${proto}"
-				set firewall.bypass_${_psec}.match='dest_net'
-				set firewall.bypass_${_psec}.family='ipv4'
-				set firewall.bypass_${_psec}.enabled='1'
-				set firewall.bypass6_${_psec}=ipset
-				set firewall.bypass6_${_psec}.name="bypass6_${proto}"
-				set firewall.bypass6_${_psec}.match='dest_net'
-				set firewall.bypass6_${_psec}.family='ipv6'
-				set firewall.bypass6_${_psec}.enabled='1'
-			EOF
+	ALLIPS="$(sqlite3 /usr/share/omr-bypass/omr-bypass.db "select ip from ipproto where proto=\"$proto\";" ".exit") $cips"
+	if [ -n "${ALLIPS# }" ]; then
+		local _psec
+		_proto_section_id _psec "$proto"
+		cat >> "$_fw_uci_batch" <<-EOF
+			set firewall.bypass_${_psec}=ipset
+			set firewall.bypass_${_psec}.name="bypass_${proto}"
+			set firewall.bypass_${_psec}.match='dest_net'
+			set firewall.bypass_${_psec}.family='ipv4'
+			set firewall.bypass_${_psec}.enabled='1'
+			set firewall.bypass6_${_psec}=ipset
+			set firewall.bypass6_${_psec}.name="bypass6_${proto}"
+			set firewall.bypass6_${_psec}.match='dest_net'
+			set firewall.bypass6_${_psec}.family='ipv6'
+			set firewall.bypass6_${_psec}.enabled='1'
+		EOF
 
-			if [ "$vpn" != "1" ]; then
-				for zone in $(_get_firewall_zones); do
-					cat >> "$_fw_uci_batch" <<-EOF
-					set firewall.bypass_${_psec}_${zone}_rule=rule
-					set firewall.bypass_${_psec}_${zone}_rule.name="bypass_${proto}_${zone}_rule"
-					set firewall.bypass_${_psec}_${zone}_rule.src="${zone}"
-					set firewall.bypass_${_psec}_${zone}_rule.proto="${tcpudp}"
-					set firewall.bypass_${_psec}_${zone}_rule.dest='*'
-					set firewall.bypass_${_psec}_${zone}_rule.family='ipv4'
-					set firewall.bypass_${_psec}_${zone}_rule.target='MARK'
-					set firewall.bypass_${_psec}_${zone}_rule.ipset="bypass_${proto}"
-					set firewall.bypass_${_psec}_${zone}_rule.enabled='1'
-					set firewall.bypass_${_psec}_${zone}_rule.set_mark="0x4539${intfid}"
-					set firewall.bypass6_${_psec}_${zone}_rule=rule
-					set firewall.bypass6_${_psec}_${zone}_rule.name="bypass6_${proto}_${zone}_rule"
-					set firewall.bypass6_${_psec}_${zone}_rule.src="${zone}"
-					set firewall.bypass6_${_psec}_${zone}_rule.family='ipv6'
-					set firewall.bypass6_${_psec}_${zone}_rule.dest='*'
-					set firewall.bypass6_${_psec}_${zone}_rule.proto="${tcpudp}"
-					set firewall.bypass6_${_psec}_${zone}_rule.target='MARK'
-					set firewall.bypass6_${_psec}_${zone}_rule.set_mark="0x6539${intfid}"
-					set firewall.bypass6_${_psec}_${zone}_rule.ipset="bypass6_${proto}"
-					set firewall.bypass6_${_psec}_${zone}_rule.enabled='1'
-					EOF
-				done
-				_intf_rules_all_rules ${proto} ${intfid} ${tcpudp}
-			fi
-			local _nft4="" _nft6="" _nft4n=0 _nft6n=0
-			for ip in $ALLIPS; do
-				valid_ip4=""
-				valid_ip6=""
-				if _valid_ip4net "$ip"; then
-					valid_ip4=$( valid_subnet4 "$ip" )
-				elif _valid_ip6net "$ip"; then
-					valid_ip6=$( valid_subnet6 "$ip" )
-				fi
-				[ "$family" = "ipv6" ] && valid_ip4=""
-				[ "$family" = "ipv4" ] && valid_ip6=""
-				if [ "$valid_ip4" = "ok" ]; then
-					if [ "$vpn" != "1" ]; then
-						_nft4="${_nft4:+$_nft4, }$ip"
-						_nft4n=$((_nft4n + 1))
-						if [ "$_nft4n" -ge 64 ]; then
-							printf 'nft add element inet fw4 bypass_%s { %s } 2>/dev/null || true\n' "$proto" "$_nft4" >> "$_fw_include"
-							_nft4="" _nft4n=0
-						fi
-					else
-						_omr_defer _uci_add_list_unique firewall.omr_dst_bypass_${intf}_4.entry "$ip"
-					fi
-				elif [ "$valid_ip6" = "ok" ]; then
-					if [ "$vpn" != "1" ]; then
-						_nft6="${_nft6:+$_nft6, }$ip"
-						_nft6n=$((_nft6n + 1))
-						if [ "$_nft6n" -ge 64 ]; then
-							printf 'nft add element inet fw4 bypass6_%s { %s } 2>/dev/null || true\n' "$proto" "$_nft6" >> "$_fw_include"
-							_nft6="" _nft6n=0
-						fi
-					else
-						_omr_defer _uci_add_list_unique firewall.omr_dst_bypass_${intf}_6.entry "$ip"
-					fi
-				fi
+		if [ "$vpn" != "1" ]; then
+			for zone in $(_get_firewall_zones); do
+				cat >> "$_fw_uci_batch" <<-EOF
+				set firewall.bypass_${_psec}_${zone}_rule=rule
+				set firewall.bypass_${_psec}_${zone}_rule.name="bypass_${proto}_${zone}_rule"
+				set firewall.bypass_${_psec}_${zone}_rule.src="${zone}"
+				set firewall.bypass_${_psec}_${zone}_rule.proto="${tcpudp}"
+				set firewall.bypass_${_psec}_${zone}_rule.dest='*'
+				set firewall.bypass_${_psec}_${zone}_rule.family='ipv4'
+				set firewall.bypass_${_psec}_${zone}_rule.target='MARK'
+				set firewall.bypass_${_psec}_${zone}_rule.ipset="bypass_${proto}"
+				set firewall.bypass_${_psec}_${zone}_rule.enabled='1'
+				set firewall.bypass_${_psec}_${zone}_rule.set_mark="0x4539${intfid}"
+				set firewall.bypass6_${_psec}_${zone}_rule=rule
+				set firewall.bypass6_${_psec}_${zone}_rule.name="bypass6_${proto}_${zone}_rule"
+				set firewall.bypass6_${_psec}_${zone}_rule.src="${zone}"
+				set firewall.bypass6_${_psec}_${zone}_rule.family='ipv6'
+				set firewall.bypass6_${_psec}_${zone}_rule.dest='*'
+				set firewall.bypass6_${_psec}_${zone}_rule.proto="${tcpudp}"
+				set firewall.bypass6_${_psec}_${zone}_rule.target='MARK'
+				set firewall.bypass6_${_psec}_${zone}_rule.set_mark="0x6539${intfid}"
+				set firewall.bypass6_${_psec}_${zone}_rule.ipset="bypass6_${proto}"
+				set firewall.bypass6_${_psec}_${zone}_rule.enabled='1'
+				EOF
 			done
-			[ -n "$_nft4" ] && printf 'nft add element inet fw4 bypass_%s { %s } 2>/dev/null || true\n' "$proto" "$_nft4" >> "$_fw_include"
-			[ -n "$_nft6" ] && printf 'nft add element inet fw4 bypass6_%s { %s } 2>/dev/null || true\n' "$proto" "$_nft6" >> "$_fw_include"
+			_intf_rules_all_rules ${proto} ${intfid} ${tcpudp}
 		fi
+		local _nft4="" _nft6="" _nft4n=0 _nft6n=0
+		for ip in $ALLIPS; do
+			valid_ip4=""
+			valid_ip6=""
+			if _valid_ip4net "$ip"; then
+				valid_ip4=$( valid_subnet4 "$ip" )
+			elif _valid_ip6net "$ip"; then
+				valid_ip6=$( valid_subnet6 "$ip" )
+			fi
+			[ "$family" = "ipv6" ] && valid_ip4=""
+			[ "$family" = "ipv4" ] && valid_ip6=""
+			if [ "$valid_ip4" = "ok" ]; then
+				if [ "$vpn" != "1" ]; then
+					_nft4="${_nft4:+$_nft4, }$ip"
+					_nft4n=$((_nft4n + 1))
+					if [ "$_nft4n" -ge 64 ]; then
+						printf 'nft add element inet fw4 bypass_%s { %s } 2>/dev/null || true\n' "$proto" "$_nft4" >> "$_fw_include"
+						_nft4="" _nft4n=0
+					fi
+				else
+					_omr_defer _uci_add_list_unique firewall.omr_dst_bypass_${intf}_4.entry "$ip"
+				fi
+			elif [ "$valid_ip6" = "ok" ]; then
+				if [ "$vpn" != "1" ]; then
+					_nft6="${_nft6:+$_nft6, }$ip"
+					_nft6n=$((_nft6n + 1))
+					if [ "$_nft6n" -ge 64 ]; then
+						printf 'nft add element inet fw4 bypass6_%s { %s } 2>/dev/null || true\n' "$proto" "$_nft6" >> "$_fw_include"
+						_nft6="" _nft6n=0
+					fi
+				else
+					_omr_defer _uci_add_list_unique firewall.omr_dst_bypass_${intf}_6.entry "$ip"
+				fi
+			fi
+		done
+		[ -n "$_nft4" ] && printf 'nft add element inet fw4 bypass_%s { %s } 2>/dev/null || true\n' "$proto" "$_nft4" >> "$_fw_include"
+		[ -n "$_nft6" ] && printf 'nft add element inet fw4 bypass6_%s { %s } 2>/dev/null || true\n' "$proto" "$_nft6" >> "$_fw_include"
 	fi
 	# Use dnsmasq ipset to bypass domains of the proto. The database holds
 	# plain domains: nDPI's any-TLD patterns ("youtube.") are expanded when
@@ -2996,9 +2987,8 @@ _bypass_proto_collect_ndpid() {
 }
 
 # Categories (a set of protos grouped in omr-bypass-proto.json) were never
-# registered with the nDPId consumer: a category rule with ndpi=1 skipped the
-# static DB IP list (via _bypass_proto_core's ndpi gate) but no mechanism ever
-# watched for the live flows, so the rule silently bypassed nothing. Expand
+# registered with the nDPId consumer: a category rule with ndpi=1 got no
+# live detections, only its static lists. Expand
 # the category into its member protos here, same as _bypass_proto_collect_ndpid
 # does for a single dpis proto.
 _bypass_category_collect_ndpid() {
@@ -3268,13 +3258,12 @@ start_service() {
 	# Cache proxy/VPN/ndpi/ndpid state — read once, reused by _intf_rule and _bypass_proto_core (called per interface/proto)
 	_omr_proxy=$(uci -q get openmptcprouter.settings.proxy)
 	_omr_ndpi=$(uci -q get openmptcprouter.settings.ndpi)
-	# A dpis/categories rule's ndpi option: 1 (saved ticked) relies on
-	# nDPId instead of the static address list, 0 uses the list only, and
+	# A dpis/categories rule's ndpi option: 1 (saved ticked) adds nDPId's
+	# detections to the static address list, 0 uses the list only, and
 	# no option at all (rules saved before LuCI wrote it, the CLI, the
-	# 41_omr-bypass migration) is what it always was: the list, with nDPId's
-	# detections added when nDPId runs, and nDPId started for a dpis rule
-	# but not for a category. Reading a missing option as 1 dropped the
-	# list of those rules on upgrade and started nDPId for every category.
+	# 41_omr-bypass migration) is what it always was: nDPId started for a
+	# dpis rule but not for a category. Reading a missing option as 1
+	# started nDPId for every category.
 	_omr_ndpid=0
 	_ndpid_wanted=0
 	if [ -x /usr/sbin/ndpid ]; then
