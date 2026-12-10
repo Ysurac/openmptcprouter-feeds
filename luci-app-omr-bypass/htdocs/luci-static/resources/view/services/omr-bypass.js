@@ -200,6 +200,12 @@ return L.view.extend({
 		o.optional = false;
 		o.rmempty = false;
 
+		if (testhosts[5]) {
+			o = s.option(form.Flag, 'ndpi_reset', _('Reset connections detected late'),
+				_('nDPI detects a protocol after the connection has started through the proxy. Reset such a TCP connection, so the client connects again and the new connection is bypassed. Applications see the connection drop once.'));
+			o.default = o.disabled;
+		}
+
 		/*
 		o = s.option(form.Flag, 'noipv6', _('Disable IPv6 AAAA DNS results for bypassed domains'));
 		o.default = o.disabled;

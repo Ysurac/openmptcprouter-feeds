@@ -62,6 +62,11 @@ _valid_ip6() {
 	esac
 }
 
+_valid_port() {
+	case "$1" in ""|*[!0-9]*|0*) return 1 ;; esac
+	[ "${#1}" -le 5 ] && [ "$1" -le 65535 ]
+}
+
 # The set names are made of the proto, interface and DSCP class of each
 # entry. The proto keeps what omr-bypass-nft's _rule_proto allows, as
 # nDPI names have dashes (JSON-RPC, NAT-PMP) and so do nft set names.
@@ -98,6 +103,10 @@ proto_list="${_list# }"
 [ -z "$proto_list" ] && exit 1
 
 echo $$ > "$PIDFILE"
+
+# omr-bypass.global.ndpi_reset: reset the flows moved to a bypass, see
+# _ndpid_reset_include in omr-bypass-nft
+RESET=$(uci -q get omr-bypass.global.ndpi_reset)
 
 # ndpisrvd exposes two distributor endpoints:
 #   - TCP (127.0.0.1:7000 by default) — works with GNU netcat and BusyBox nc
@@ -163,6 +172,7 @@ while true; do
 		# category rule is one entry per protocol of the category)
 		proto_lc=$(printf '%s' "$proto_str" | tr 'A-Z' 'a-z')
 
+		_reset=""
 		for pair in $proto_list; do
 			bp_lc="${pair%%=*}"
 			entry="${pair#*=}"
@@ -195,6 +205,7 @@ while true; do
 			# Routing-bypass fwmark and DSCP marking are independent --
 			# a rule can have an interface, a dscp class, or both (same
 			# convention as _bypass_asn/_dscp_ip for the static lists).
+			[ -n "$intf" ] && _reset="$RESET"
 			if [ "$is_v6" = "1" ]; then
 				if [ "$intf" = "all" ]; then
 					nft add element inet fw4 bypass6_${bp} { "$dst_ip" } 2>/dev/null
@@ -211,6 +222,18 @@ while true; do
 				[ -n "$dscp" ] && nft add element inet fw4 omr_dst_bypass_dscp_${dscp}_4 { "$dst_ip" } 2>/dev/null
 			fi
 		done
+		# after the sets above, so the client's next connection bypasses
+		[ "$_reset" = "1" ] || continue
+		[ "$(echo "$json" | jsonfilter -q -e '@.l4_proto' 2>/dev/null)" = "tcp" ] || continue
+		src_ip=$(echo "$json" | jsonfilter -q -e '@.src_ip' 2>/dev/null)
+		src_port=$(echo "$json" | jsonfilter -q -e '@.src_port' 2>/dev/null)
+		dst_port=$(echo "$json" | jsonfilter -q -e '@.dst_port' 2>/dev/null)
+		_valid_port "$src_port" && _valid_port "$dst_port" || continue
+		if [ "$is_v6" = "1" ]; then
+			_valid_ip6 "$src_ip" && nft add element inet fw4 omr_bypass_reset6 { "$src_ip" . "$src_port" . "$dst_ip" . "$dst_port" } 2>/dev/null
+		else
+			_valid_ip4 "$src_ip" && nft add element inet fw4 omr_bypass_reset4 { "$src_ip" . "$src_port" . "$dst_ip" . "$dst_port" } 2>/dev/null
+		fi
 	done
 	sleep 2
 done

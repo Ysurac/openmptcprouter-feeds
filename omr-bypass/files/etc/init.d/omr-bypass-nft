@@ -3020,6 +3020,37 @@ _bypass_category_collect_ndpid() {
 	done
 }
 
+# global.ndpi_reset=1: nDPId classifies a TCP connection after its SYN went to
+# the proxy, so it stayed there. ndpid-consumer puts the flow in
+# omr_bypass_reset4/6 and the client's next packet to the proxy gets a TCP
+# reset (from the server's address, the redirect is undone): the client
+# connects again and the new connection bypasses. Only the input hook: a
+# connection already bypassed is forwarded and never reset. At most 20 in a
+# row, then 10 a minute, per client and server, should the new connection
+# be proxied again. The client's own RSTs pass: they answer the proxy's
+# next packets and close its socket, which stayed open for minutes.
+_ndpid_reset_include() {
+	local f a
+	for f in 4 6; do
+		a=ip; [ "$f" = "6" ] && a=ip6
+		cat >> "$_fw_include" <<-EOF
+			nft add set inet fw4 omr_bypass_reset${f} "{ type ipv${f}_addr . inet_service . ipv${f}_addr . inet_service; timeout 1m; }" 2>/dev/null || true
+			nft add set inet fw4 omr_bypass_reset_rl${f} "{ type ipv${f}_addr . ipv${f}_addr; flags dynamic; timeout 5m; }" 2>/dev/null || true
+		EOF
+	done
+	cat >> "$_fw_include" <<-'EOF'
+		nft add chain inet fw4 omr_bypass_reset "{ type filter hook input priority filter - 1; policy accept; }" 2>/dev/null || true
+		nft flush chain inet fw4 omr_bypass_reset 2>/dev/null || true
+	EOF
+	for f in 4 6; do
+		a=ip; [ "$f" = "6" ] && a=ip6
+		cat >> "$_fw_include" <<-EOF
+			nft add rule inet fw4 omr_bypass_reset meta l4proto tcp "tcp flags & rst == 0" ct direction original ct original ${a} saddr . ct original proto-src . ct original ${a} daddr . ct original proto-dst @omr_bypass_reset${f} update @omr_bypass_reset_rl${f} "{ ct original ${a} saddr . ct original ${a} daddr limit rate over 10/minute burst 20 packets }" accept 2>/dev/null || true
+			nft add rule inet fw4 omr_bypass_reset meta l4proto tcp "tcp flags & rst == 0" ct direction original ct original ${a} saddr . ct original proto-src . ct original ${a} daddr . ct original proto-dst @omr_bypass_reset${f} counter reject with tcp reset 2>/dev/null || true
+		EOF
+	done
+}
+
 _start_ndpid_consumer() {
 	[ "$_omr_ndpid" != "1" ] && return
 	[ -z "$_bypass_proto_ndpid_list" ] && return
@@ -3374,6 +3405,7 @@ start_service() {
 		config_load omr-bypass
 		config_foreach _bypass_proto_collect_ndpid dpis
 		config_foreach _bypass_category_collect_ndpid categories
+		[ -n "$_bypass_proto_ndpid_list" ] && [ "$(uci -q get omr-bypass.global.ndpi_reset)" = "1" ] && _ndpid_reset_include
 		_start_ndpid_consumer
 	fi
 	# the list the running consumer has, read back by the next run
