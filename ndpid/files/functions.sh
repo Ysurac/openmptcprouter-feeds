@@ -49,7 +49,7 @@ parse_ndpid_event() {
 # e.g., "TLS.Google" -> "google", "QUIC.YouTube" -> "youtube"
 normalize_app_name() {
 	local proto="$1"
-	echo "$proto" | tr '.' '\n' | tail -1 | tr '[:upper:]' '[:lower:]'
+	echo "$proto" | tr '.' '\n' | tail -1 | tr 'A-Z' 'a-z'
 }
 
 # Get list of network interfaces suitable for monitoring
