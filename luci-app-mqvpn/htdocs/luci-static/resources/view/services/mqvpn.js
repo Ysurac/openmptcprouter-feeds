@@ -172,7 +172,8 @@ return L.view.extend({
 		o.rmempty = false;
 
 		o = s.option(form.DynamicList, 'dns', _('DNS servers'));
-		o.datatype = 'ipaddr';
+		// mqvpn 0.22 refuses to start on a DNS entry that is not a bare address
+		o.datatype = 'ipaddr("nomask")';
 		o.rmempty = true;
 
 		s = m.section(form.NamedSection, 'control', 'control', _('Control API'));
