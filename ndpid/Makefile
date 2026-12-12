@@ -12,7 +12,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=ndpid
 PKG_VERSION:=1.7.3
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 # Use git main branch for latest libndpi compatibility
 # Version 1.7 (Oct 2023) has API incompatibilities with current libndpi
@@ -21,7 +21,7 @@ PKG_SOURCE_URL:=https://github.com/utoni/nDPId.git
 PKG_SOURCE_VERSION:=b1ef7a62e57b6902098053809bbeb69eb6017c99
 PKG_MIRROR_HASH:=skip
 
-NDPI_COMMIT_HASH:=d886a5d6982a6ef430fbef3c3d8aa4d1183c0231
+NDPI_COMMIT_HASH:=dafcac83aa3736d9939460464a3dee5501842e96
 export NDPI_COMMIT_HASH
 
 PKG_MAINTAINER:=CyberMind <contact@cybermind.fr>
