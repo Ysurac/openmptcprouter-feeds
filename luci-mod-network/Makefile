@@ -4,7 +4,7 @@
 #
 # This is free software, licensed under the Apache License, Version 2.0 .
 #
-# From https://github.com/openwrt/luci/commit/d9205d99c60b620d2d776c188073d90920e90fff
+# From https://github.com/openwrt/luci/commit/87d7143d757972ffe29e266bb2f84a26cec22b51
 
 include $(TOPDIR)/rules.mk
 

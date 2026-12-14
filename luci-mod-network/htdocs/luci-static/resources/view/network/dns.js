@@ -2,7 +2,6 @@
 'require view';
 'require dom';
 'require poll';
-'require rpc';
 'require uci';
 'require form';
 'require network';
@@ -10,11 +9,25 @@
 'require tools.widgets as widgets';
 'require tools.dnsrecordhandlers as drh';
 
-const callHostHints = rpc.declare({
-	object: 'luci-rpc',
-	method: 'getHostHints',
-	expect: { '': {} }
-});
+function configureDnsmasqNetworkSelect(option) {
+	option.multiple = true;
+	option.nocreate = true;
+	option.keepunknown = true;
+	option.createlabel = _('custom');
+	// dnsmasq entries may be device names as well as UCI network names.
+	option.dropdownDatatype = 'list(string)';
+
+	option.formvalue = function(section_id) {
+		const selected = form.AbstractValue.prototype.formvalue.call(this, section_id);
+		if (selected == null)
+			return selected;
+
+		const configured = L.toArray(this.cfgvalue(section_id));
+		// The dropdown sorts its choices. Keep the UCI order of retained entries.
+		return configured.filter(name => selected.includes(name))
+			.concat(selected.filter(name => !configured.includes(name)));
+	};
+}
 
 function validateHostname(sid, s) {
 	if (!s) return true;
@@ -25,7 +38,7 @@ function validateHostname(sid, s) {
 	const labels = s.replace(/^\*?\.?|\.$/g, '').split(/\./);
 
 	for (const label of labels) {
-		if (!label.match(/^[a-z0-9_](?:[a-z0-9-]{0,61}[a-z0-9])?$/i))
+		if (!label.match(/^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/i))
 			return _('Expecting: %s').format(_('valid hostname'));
 	}
 
@@ -92,7 +105,7 @@ function validateServerSpec(sid, s) {
 return view.extend({
 	load() {
 		return Promise.all([
-			callHostHints(),
+			network.getHostHints(),
 			uci.load('firewall')
 		]);
 	},
@@ -273,8 +286,7 @@ return view.extend({
 		o = s.taboption('devices', widgets.NetworkSelect, 'interface',
 			_('Listen interfaces'),
 			_('Listen only on the specified interfaces, and loopback if not excluded explicitly.'));
-		o.multiple = true;
-		o.nocreate = true;
+		configureDnsmasqNetworkSelect(o);
 
 		o = s.taboption('devices', widgets.IPSelect, 'listen_address',
 			_('Listen addresses'),
@@ -285,8 +297,7 @@ return view.extend({
 			_('Exclude interfaces'),
 			_('Do not listen on the specified interfaces.'));
 		o.loopback = true;
-		o.multiple = true;
-		o.nocreate = true;
+		configureDnsmasqNetworkSelect(o);
 
 		o = s.taboption('devices', form.Value, 'port',
 			_('DNS server port'),
@@ -437,16 +448,8 @@ return view.extend({
 		so.rmempty = false;
 		so.datatype = 'ipaddr("nomask")';
 
-		const ipaddrs = {};
-
-		Object.keys(hosts).forEach(function(mac) {
-			for (const addr of L.toArray(hosts[mac].ipaddrs || hosts[mac].ipv4))
-				ipaddrs[addr] = hosts[mac].name || mac;
-		});
-
-		L.sortedKeys(ipaddrs, null, 'addr').forEach(function(ipv4) {
-			so.value(ipv4, '%s (%s)'.format(ipv4, ipaddrs[ipv4]));
-		});
+		for (const [ipv4, hint] of hosts.getIPHints('ipv4'))
+			so.value(ipv4, '%s (%s)'.format(ipv4, hint));
 
 		o = dnss.taboption('dnsrr', form.SectionValue, '__dnsrr__', form.GridSection, 'dnsrr', null, 
 			_('Set an arbitrary resource record (RR) type.') + '<br/>' + 
@@ -518,7 +521,6 @@ return view.extend({
 			let target = this.section.formvalue(section_id, '_svc_target') || '.';
 			let params = value.trim().split('\n').map(l => l.trim()).filter(Boolean);
 
-			// eslint-disable-next-line no-undef
 			const hex = drh.buildSvcbHex(priority, target, params);	
 			uci.set('dhcp', section_id, 'hexdata', hex);
 		};
@@ -528,7 +530,6 @@ return view.extend({
 			if (rrnum !== '65') return null;
 
 			let hexdata = uci.get('dhcp', section_id, 'hexdata');
-			// eslint-disable-next-line no-undef
 			return drh.parseSvcbHex(hexdata);
 		};
 
@@ -603,12 +604,14 @@ return view.extend({
 			)
 		);
 		o.depends('rebind_protection', '1');
+		o.retain = true;
 
 		o = s.taboption('filteropts', form.DynamicList, 'rebind_domain',
 			_('Domain whitelist'),
 			customi18n(_('List of domains to allow {rfc_1918_link} responses for.') )
 		);
 		o.depends('rebind_protection', '1');
+		o.retain = true;
 		o.optional = true;
 		o.placeholder = 'ihost.netflix.com';
 		o.validate = validateAddressList;
@@ -853,8 +856,11 @@ return view.extend({
 		so.placeholder = 'fw4';
 		so.rmempty = true;
 
-		so = ss.option(form.ListValue, 'table_family', _('Table IP family'), _('Defaults to IPv4+6.') + ' ' + _('Can be hinted by adding 4 or 6 to the name.') + '<br />' +
-			_('Adding an IPv6 to an IPv4 set and vice-versa silently fails.'));
+		so = ss.option(form.ListValue, 'table_family', _('Table IP family'),
+			_('Must match the nft table family that holds the set, as shown by nft list sets.') + ' ' +
+			_('The default fw4 table uses inet (IPv4+6).') + '<br />' +
+			_('With inet, dnsmasq uses the UCI family option if set, otherwise infers it from the set name or type.') + ' ' +
+			_('With ip or ip6, dnsmasq adds only IPv4 or IPv6 addresses to the set, respectively.'));
 		so.editable = false;
 		so.rmempty = true;
 		so.value('inet', _('IPv4+6'));
