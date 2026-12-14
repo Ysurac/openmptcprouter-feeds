@@ -3,7 +3,7 @@
 #
 # This is free software, licensed under the Apache License, Version 2.0 .
 #
-# From https://github.com/openwrt/luci/commit/0e2783557642331eb0afdc92d02c1d624f44fef7
+# From https://github.com/openwrt/luci/commit/87d7143d757972ffe29e266bb2f84a26cec22b51
 
 include $(TOPDIR)/rules.mk
 
@@ -11,7 +11,7 @@ LUCI_TITLE:=Firewall and port forwarding application
 LUCI_DEPENDS:=+luci-base +uci-firewall
 
 PKG_LICENSE:=Apache-2.0
-PKG_MAINTAINER:=Jo-Philipp Wich <jo@mein.io>
+PKG_MAINTAINER:=
 
 # Same date scheme as luci.mk, prefixed with 1 so the fork always sorts
 # above the OpenWrt build and apk upgrade never replaces it
