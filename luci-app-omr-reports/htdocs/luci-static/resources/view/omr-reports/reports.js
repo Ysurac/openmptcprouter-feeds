@@ -31,7 +31,7 @@ function isoDate(d) {
 }
 
 function deviceName(id) {
-	var name = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(id) ? hosts.getHostnameByMACAddr(id) : hosts.getHostnameByIPAddr(id);
+	var name = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(id) ? hosts.getHostnameByMACAddr(id.toUpperCase()) : hosts.getHostnameByIPAddr(id);
 	return name || id;
 }
 
@@ -68,7 +68,7 @@ function chart(series) {
 	series.forEach(function(s, i) {
 		var hr = 160 * s.rx / max, ht = 160 * s.tx / max, x = i * w;
 		var title = '%s: %s %s, %s %s'.format(seriesLabel(s.label), _('Download'), bytes(s.rx), _('Upload'), bytes(s.tx));
-		bars.push(E('rect', { x: x + w * 0.1 + '%', y: 180 - hr - ht, width: w * 0.8 + '%', height: ht, fill: '#e8a33d' }, [ E('title', {}, title) ]));
+		bars.push(E('rect', { x: x + w * 0.1 + '%', y: 180 - hr - ht, width: w * 0.8 + '%', height: ht, fill: '#c97d12' }, [ E('title', {}, title) ]));
 		bars.push(E('rect', { x: x + w * 0.1 + '%', y: 180 - hr, width: w * 0.8 + '%', height: hr, fill: '#4a90d9' }, [ E('title', {}, title) ]));
 		bars.push(E('text', { x: x + w / 2 + '%', y: 196, 'text-anchor': 'middle', 'font-size': 10, fill: 'currentColor' }, seriesLabel(s.label)));
 	});
@@ -82,7 +82,7 @@ function chart(series) {
 		svg,
 		E('div', { 'style': 'font-size:90%' }, [
 			E('span', { 'style': 'color:#4a90d9' }, '■ '), _('Download'), ' ',
-			E('span', { 'style': 'color:#e8a33d' }, '■ '), _('Upload'),
+			E('span', { 'style': 'color:#c97d12' }, '■ '), _('Upload'),
 			' — ', _('Max: %s').format(bytes(max))
 		])
 	]);

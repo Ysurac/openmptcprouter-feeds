@@ -42,14 +42,65 @@ ndpid_off() {
 
 EXTRA_COMMANDS="ndpid_off"
 
+# The live rate per device: byte counters per address seen on the LAN, in a
+# table of its own that fw4 reloads leave alone. The LAN is the zones
+# without masquerading: lan and the networks of omr-networks, not wan or vpn.
+_live_on() {
+	local z n d devs=""
+	for z in $(uci -q show firewall | sed -n 's/^firewall\.\([^.=]*\)=zone$/\1/p'); do
+		[ "$(uci -q get "firewall.$z.masq")" = "1" ] && continue
+		n="$(uci -q get "firewall.$z.name")"
+		case "$n" in ""|*[!A-Za-z0-9_-]*) continue ;; esac
+		for d in $(fw4 -q zone "$n" 2>/dev/null); do
+			# a wildcard device would need an interval set
+			case "$d" in *[!A-Za-z0-9_.@-]*) continue ;; esac
+			devs="${devs:+$devs, }\"$d\""
+		done
+	done
+	if [ -z "$devs" ]; then
+		_live_off
+		return 0
+	fi
+	# already there: only the devices change, the counters go on
+	if nft list table inet omr_reports >/dev/null 2>&1; then
+		printf 'flush set inet omr_reports lan\nadd element inet omr_reports lan { %s }\n' "$devs" | nft -f -
+		return
+	fi
+	nft -f - <<-EOF
+		table inet omr_reports {
+			set lan { type ifname; elements = { $devs } }
+			set tx4 { type ipv4_addr; size 4096; flags dynamic,timeout; timeout 1h; counter; }
+			set tx6 { type ipv6_addr; size 4096; flags dynamic,timeout; timeout 1h; counter; }
+			set rx4 { type ipv4_addr; size 4096; flags dynamic,timeout; timeout 1h; counter; }
+			set rx6 { type ipv6_addr; size 4096; flags dynamic,timeout; timeout 1h; counter; }
+			chain pre {
+				type filter hook prerouting priority -300; policy accept;
+				iifname @lan update @tx4 { ip saddr }
+				iifname @lan update @tx6 { ip6 saddr }
+			}
+			chain post {
+				type filter hook postrouting priority 300; policy accept;
+				oifname @lan ip daddr != { 224.0.0.0/4, 255.255.255.255 } update @rx4 { ip daddr }
+				oifname @lan ip6 daddr != ff00::/8 update @rx6 { ip6 daddr }
+			}
+		}
+	EOF
+}
+
+_live_off() {
+	nft delete table inet omr_reports >/dev/null 2>&1
+}
+
 start_service() {
 	local enabled
 	config_load omr-reports
 	config_get_bool enabled settings enabled 0
 	if [ "$enabled" != "1" ]; then
+		_live_off
 		ndpid_off
 		return 0
 	fi
+	_live_on
 	_ndpid_on
 	procd_open_instance collector
 	procd_set_param command /usr/bin/omr-reports collect
@@ -59,13 +110,21 @@ start_service() {
 	# nc ends when ndpisrvd restarts: connect again
 	procd_set_param respawn 3600 5 0
 	procd_close_instance
+	# the history: the live counters of each minute
+	procd_open_instance sampler
+	procd_set_param command /usr/bin/omr-reports sample
+	procd_set_param file /etc/config/omr-reports
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
 }
 
 # the day collected so far, to flash
 stop_service() {
+	_live_off
 	/usr/bin/omr-reports save
 }
 
 service_triggers() {
-	procd_add_reload_trigger omr-reports
+	# firewall: a zone or its networks changed, the LAN devices with them
+	procd_add_reload_trigger omr-reports firewall
 }

@@ -1,0 +1,32 @@
+#!/bin/sh
+#
+# Copyright (C) 2026 Ycarus (Yannick Chabanois) <ycarus@zugaina.org> for OpenMPTCProuter
+#
+# This is free software, licensed under the GNU General Public License v2.
+# See /LICENSE for more information.
+#
+# What a device says it is in its DHCP request (option 60, the vendor class:
+# "android-dhcp-14", "MSFT 5.0"...), for the Live page. Kept in RAM while
+# its lease lives.
+
+mac=$(printf '%s' "$MACADDR" | tr 'A-F' 'a-f')
+case "$mac" in
+	[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
+	*) exit 0 ;;
+esac
+dir=/var/run/omr-reports/dhcp
+
+case "$ACTION" in
+	remove)
+		rm -f "$dir/$mac"
+		;;
+	add|update)
+		# From the client: a whitelist
+		vc=$(printf '%s' "$DNSMASQ_VENDOR_CLASS" | tr -cd 'A-Za-z0-9 ._:/()+-' | cut -c1-64)
+		# dnsmasq forgets it when it restarts: keep the one already known
+		[ -n "$vc" ] || exit 0
+		mkdir -p "$dir" && printf '%s\n' "$vc" > "$dir/$mac.tmp" && mv "$dir/$mac.tmp" "$dir/$mac"
+		;;
+esac
+
+exit 0

@@ -8,6 +8,7 @@
 // events nDPId sends through ndpisrvd.
 //
 // Usage: omr-reports collect [file]   read the events (ndpisrvd, or a file)
+//        omr-reports sample           read the nft counters each minute (history)
 //        omr-reports save             copy the live day files to db_dir
 //        omr-reports cron             compact old days, send the mail summary
 //        omr-reports report <period> [YYYYMMDD] [device]
@@ -319,7 +320,10 @@ function save_db(c) {
 
 function collect(path) {
 	let c = conf();
-	let input = path ? fs.open(path) : fs.popen(`exec nc ${c.host} ${c.port} 2>/dev/null`);
+	// BusyBox nc hangs up at the end of its stdin, /dev/null under procd: a
+	// FIFO opened read-write never ends
+	mkdirp(LIVE_DIR);
+	let input = path ? fs.open(path) : fs.popen(`[ -p ${LIVE_DIR}/nc.in ] || mkfifo -m 600 ${LIVE_DIR}/nc.in; exec nc ${c.host} ${c.port} <>${LIVE_DIR}/nc.in 2>/dev/null`);
 	if (!input) {
 		warn('omr-reports: no event source\n');
 		exit(1);
@@ -375,7 +379,7 @@ function save(c) {
 	let today = ymd(time());
 	mkdirp(c.db);
 	for (let f in fs.lsdir(LIVE_DIR) || []) {
-		let m = match(f, /^([0-9]{8})\.json$/);
+		let m = match(f, /^([0-9]{8})(-h)?\.json$/);
 		if (!m)
 			continue;
 		let d = readjson(`${LIVE_DIR}/${f}`);
@@ -446,8 +450,26 @@ function compact(c) {
 	let cutoff = ymd(time() - HOST_DAYS * 86400);
 	let l = localtime(time());
 	let keep = l.year * 12 + l.mon - 1 - c.months;
+	let yesterday = ymd(day_ts(today) - 86400);
 	for (let f in sort(fs.lsdir(c.db) || [])) {
-		let m = match(f, /^([0-9]{8})\.json$/);
+		let m = match(f, /^([0-9]{8})-h\.json$/);
+		if (m && m[1] < cutoff) {
+			fs.unlink(`${c.db}/${f}`);
+			continue;
+		}
+		// the 24h curve needs today and yesterday only
+		if (m && m[1] < yesterday) {
+			let h = readjson(`${c.db}/${f}`);
+			if (h?.min) {
+				delete h.min;
+				delete h.macs;
+				writejson(`${c.db}/${f}`, h);
+			}
+			continue;
+		}
+		if (m)
+			continue;
+		m = match(f, /^([0-9]{8})\.json$/);
 		if (m && m[1] < cutoff) {
 			let d = readjson(`${c.db}/${f}`);
 			let mp = `${c.db}/${substr(m[1], 0, 6)}.json`;
@@ -642,9 +664,10 @@ function status(c) {
 	};
 	let days = [], size = 0;
 	for (let f in fs.lsdir(c.db) || []) {
-		let m = match(f, /^([0-9]{6,8})\.json$/);
+		let m = match(f, /^([0-9]{6,8})(-h)?\.json$/);
 		if (m) {
-			push(days, m[1]);
+			if (!m[2])
+				push(days, m[1]);
 			size += fs.stat(`${c.db}/${f}`)?.size || 0;
 		}
 	}
@@ -654,6 +677,261 @@ function status(c) {
 		db_dir: c.db, size, oldest: days[0] || '', newest: days[length(days) - 1] || '',
 		today: ymd(time())
 	};
+}
+
+// the byte counters of the omr_reports nft table (init script), per address:
+// { <ip>: [ rx, tx ] }, null without the table
+function counters() {
+	let p = fs.popen('nft -j list table inet omr_reports 2>/dev/null'), o = null;
+	try { o = json(p?.read('all') || ''); } catch (e) { }
+	p?.close();
+	if (type(o?.nftables) != 'array')
+		return null;
+	let r = {};
+	for (let x in o.nftables) {
+		let s = x?.set;
+		if (type(s?.name) != 'string' || !match(s.name, /^[rt]x[46]$/))
+			continue;
+		let i = substr(s.name, 0, 1) == 'r' ? 0 : 1;
+		for (let e in s.elem || []) {
+			let v = r[lc('' + e?.elem?.val)] ??= [ 0, 0 ];
+			v[i] += +e?.elem?.counter?.bytes || 0;
+		}
+	}
+	return r;
+}
+
+// live: the bytes each LAN device sent and received since the counters
+// started; the page makes a rate of two reads. An address unused for an hour
+// leaves its set: a total can go down, the page takes it as 0.
+function live() {
+	let cnt = counters();
+	if (!cnt)
+		return { error: 'not running' };
+	refresh_neigh(time());
+	let devs = {};
+	for (let ip, v in cnt) {
+		let mac = neigh[ip];
+		if (!mac || mine[ip])
+			continue;
+		let d = devs[mac] ??= { ip, rx: 0, tx: 0 };
+		// the IPv4 address names a device better than one of its IPv6 ones
+		if (index(ip, ':') < 0)
+			d.ip = ip;
+		d.rx += v[0];
+		d.tx += v[1];
+	}
+	for (let mac, d in devs) {
+		let vc = fs.readfile(`${LIVE_DIR}/dhcp/${mac}`);
+		if (vc)
+			d.dhcp = trim(vc);
+	}
+	return { devices: devs };
+}
+
+// set_name: names a LAN device in the DHCP host section of its MAC address,
+// the name LuCI and dnsmasq give it; an empty name drops it
+function set_name(mac, name) {
+	mac = lc(type(mac) == 'string' ? mac : '');
+	name = type(name) == 'string' ? name : '';
+	if (!match(mac, RE_MAC))
+		return { error: 'invalid mac' };
+	// a DNS label: dnsmasq serves it
+	if (length(name) && !match(name, /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/))
+		return { error: 'invalid name' };
+	let c = cursor(), sid = null, used = false;
+	c.foreach('dhcp', 'host', (s) => {
+		let macs = map(type(s.mac) == 'array' ? s.mac : split(s.mac || '', /\s+/), lc);
+		if (index(macs, mac) >= 0)
+			sid ??= s['.name'];
+		else if (length(name) && lc(s.name || '') == lc(name))
+			used = true;
+	});
+	if (used)
+		return { error: 'name in use' };
+	if (!sid && !length(name))
+		return {};
+	if (!sid) {
+		sid = c.add('dhcp', 'host');
+		c.set('dhcp', sid, 'mac', mac);
+	}
+	if (length(name))
+		c.set('dhcp', sid, 'name', name);
+	// a static lease (IP, tag...) stays, only the name goes
+	else if (length(filter(keys(c.get_all('dhcp', sid)), (k) => substr(k, 0, 1) != '.' && k != 'mac' && k != 'name')))
+		c.delete('dhcp', sid, 'name');
+	else
+		c.delete('dhcp', sid);
+	c.commit('dhcp');
+	system('/etc/init.d/dnsmasq reload >/dev/null 2>&1');
+	return {};
+}
+
+// --- history ------------------------------------------------------------------
+//
+// The sampler reads the counters each minute. A history day, <date>-h.json:
+// { date, macs: [ <mac> ], min: [ 1440 x null | [ rx, tx, top ] ],
+//   hours: [ 24 x null | { rx, tx, peak: [ rx, tx ], devs: { <mac>: [ rx, tx ] } } ] }
+// in bytes. top: the index in macs of the device that received the most in
+// that minute, -1 for none; peak: the most bytes of one minute. The cron drops
+// the minutes of the days before yesterday, and the days after HOST_DAYS.
+
+function load_hist(c, d) {
+	return readjson(`${LIVE_DIR}/${d}-h.json`) || readjson(`${c.db}/${d}-h.json`);
+}
+
+function new_hist(c, d) {
+	let h = load_hist(c, d) || {};
+	h.date = d;
+	if (type(h.macs) != 'array')
+		h.macs = [];
+	if (type(h.min) != 'array' || length(h.min) != 1440) {
+		h.min = [];
+		for (let i = 0; i < 1440; i++)
+			push(h.min, null);
+	}
+	if (type(h.hours) != 'array' || length(h.hours) != 24) {
+		h.hours = [];
+		for (let i = 0; i < 24; i++)
+			push(h.hours, null);
+	}
+	return h;
+}
+
+// devs: { <mac>: [ rx, tx ] } of the minute l (localtime)
+function add_minute(h, l, devs) {
+	let hr = h.hours[l.hour] ??= { rx: 0, tx: 0, peak: [ 0, 0 ], devs: {} };
+	let rx = 0, tx = 0, top = null, max = 0;
+	for (let mac, v in devs) {
+		if (v[0] + v[1] == 0)
+			continue;
+		rx += v[0];
+		tx += v[1];
+		if (v[0] > max) {
+			max = v[0];
+			top = mac;
+		}
+		if (!hr.devs[mac] && length(hr.devs) >= MAX_DEVICES)
+			continue;
+		let x = hr.devs[mac] ??= [ 0, 0 ];
+		x[0] += v[0];
+		x[1] += v[1];
+	}
+	let ti = top ? index(h.macs, top) : -1;
+	if (top && ti < 0 && length(h.macs) < MAX_DEVICES) {
+		push(h.macs, top);
+		ti = length(h.macs) - 1;
+	}
+	// two reads in one minute (a restart) add up
+	let i = l.hour * 60 + l.min, m = h.min[i] ??= [ 0, 0, -1 ];
+	m[0] += rx;
+	m[1] += tx;
+	if (ti >= 0)
+		m[2] = ti;
+	hr.rx += rx;
+	hr.tx += tx;
+	for (let k = 0; k < 2; k++)
+		if (m[k] > hr.peak[k])
+			hr.peak[k] = m[k];
+}
+
+function sample() {
+	let c = conf(), h = null, prev = null, prev_t = 0, last_save = time();
+	let flush = (db) => {
+		if (!h)
+			return;
+		mkdirp(LIVE_DIR);
+		writejson(`${LIVE_DIR}/${h.date}-h.json`, h);
+		if (db) {
+			mkdirp(c.db);
+			writejson(`${c.db}/${h.date}-h.json`, h);
+		}
+	};
+	while (true) {
+		let cnt = counters(), now = time();
+		// a read more than 90 s after the last one (a stalled router) would
+		// put several minutes in one: it only starts the counting again
+		if (cnt && prev && now - prev_t <= 90) {
+			// the minute that just ended
+			let l = localtime(now - 30), d = sprintf('%04d%02d%02d', l.year, l.mon, l.mday);
+			if (h?.date != d) {
+				let old = h?.date;
+				flush(true);
+				if (old)
+					fs.unlink(`${LIVE_DIR}/${old}-h.json`);
+				h = new_hist(c, d);
+			}
+			refresh_neigh(now);
+			let devs = {};
+			for (let ip, v in cnt) {
+				let mac = neigh[ip];
+				if (!mac || mine[ip])
+					continue;
+				let p = prev[ip] || [ 0, 0 ], x = devs[mac] ??= [ 0, 0 ];
+				// lower: the address left its set (unused for an hour) or the
+				// table was made again, its counter starts from 0
+				for (let k = 0; k < 2; k++)
+					x[k] += v[k] >= p[k] ? v[k] - p[k] : v[k];
+			}
+			add_minute(h, l, devs);
+			flush(false);
+		}
+		prev = cnt;
+		prev_t = now;
+		if (now - last_save >= c.save * 60) {
+			flush(true);
+			last_save = now;
+		}
+		// 1 s into the next minute
+		sleep((61 - localtime(time()).sec) * 1000);
+	}
+}
+
+// the offset of local time to UTC, in seconds
+function utc_offset(t) {
+	let l = localtime(t), g = gmtime(t), d = l.yday - g.yday;
+	// across new year, the day of the year goes back to 0
+	if (d > 1 || d < -1)
+		d = d > 0 ? -1 : 1;
+	return d * 86400 + (l.hour - g.hour) * 3600 + (l.min - g.min) * 60;
+}
+
+// 24h: the last 1440 minutes, [ rx, tx, top mac ] or null each, from the
+// minute starting at from. 7d, 30d: [ rx, tx, peak rx, peak tx ] or null for
+// each hour of each day. offset: the page shows the hours of the router.
+function history(c, period) {
+	let now = time(), days = {}, offset = utc_offset(now);
+	let get = (d) => (days[d] ??= load_hist(c, d) || {});
+	if (period == '24h') {
+		let pts = [], from = now - now % 60 - 1440 * 60;
+		for (let t = from; t < from + 1440 * 60; t += 60) {
+			let l = localtime(t), h = get(sprintf('%04d%02d%02d', l.year, l.mon, l.mday));
+			let m = h.min?.[l.hour * 60 + l.min];
+			push(pts, type(m) == 'array' ? [ +m[0] || 0, +m[1] || 0, h.macs?.[m[2]] ?? null ] : null);
+		}
+		return { period, from, offset, points: pts };
+	}
+	if (!(period in [ '7d', '30d' ]))
+		return { error: 'invalid period' };
+	let out = [], today = day_ts(ymd(now));
+	for (let k = (period == '7d' ? 7 : 30) - 1; k >= 0; k--) {
+		let d = ymd(today - k * 86400), hours = [];
+		for (let x in get(d).hours || [])
+			push(hours, type(x) == 'object' ? [ +x.rx || 0, +x.tx || 0, +x.peak?.[0] || 0, +x.peak?.[1] || 0 ] : null);
+		push(out, { date: d, hours });
+	}
+	return { period, offset, days: out };
+}
+
+// the devices of one hour, the most received first
+function hour(c, date, hr) {
+	if (!valid_date(date) || type(hr) != 'int' || hr < 0 || hr > 23)
+		return { error: 'invalid hour' };
+	let x = load_hist(c, date)?.hours?.[hr];
+	let devs = [];
+	for (let mac, v in (type(x?.devs) == 'object' ? x.devs : {}))
+		push(devs, { id: mac, rx: +v[0] || 0, tx: +v[1] || 0 });
+	return { date, hour: hr, devices: sort(devs, (a, b) => b.rx - a.rx || b.tx - a.tx) };
 }
 
 // --- mail summary ----------------------------------------------------------
@@ -724,12 +1002,14 @@ if (cmd == 'collect')
 	collect(ARGV[1]);
 else if (cmd == 'save')
 	save(conf());
+else if (cmd == 'sample')
+	sample();
 else if (cmd == 'cron')
 	cron(conf());
 else if (cmd == 'report')
 	print(sprintf('%J\n', report(conf(), ARGV[1], ARGV[2], ARGV[3])));
 else if (cmd == 'rpc' && ARGV[1] == 'list')
-	print('{ "get_report": { "period": "str", "date": "str", "device": "str" }, "status": {} }\n');
+	print('{ "get_report": { "period": "str", "date": "str", "device": "str" }, "status": {}, "live": {}, "get_history": { "period": "str" }, "get_hour": { "date": "str", "hour": 0 }, "set_name": { "mac": "str", "name": "str" } }\n');
 else if (cmd == 'rpc' && ARGV[1] == 'call') {
 	let a = {};
 	try { a = json(fs.stdin.read('all') || '{}'); } catch (e) { }
@@ -740,6 +1020,14 @@ else if (cmd == 'rpc' && ARGV[1] == 'call') {
 		print(sprintf('%J\n', report(conf(), s(a.period) || 'day', s(a.date), s(a.device))));
 	else if (ARGV[2] == 'status')
 		print(sprintf('%J\n', status(conf())));
+	else if (ARGV[2] == 'live')
+		print(sprintf('%J\n', live()));
+	else if (ARGV[2] == 'get_history')
+		print(sprintf('%J\n', history(conf(), s(a.period) || '24h')));
+	else if (ARGV[2] == 'get_hour')
+		print(sprintf('%J\n', hour(conf(), a.date, a.hour)));
+	else if (ARGV[2] == 'set_name')
+		print(sprintf('%J\n', set_name(a.mac, a.name)));
 	else
 		print('{ "error": "unknown method" }\n');
 }
