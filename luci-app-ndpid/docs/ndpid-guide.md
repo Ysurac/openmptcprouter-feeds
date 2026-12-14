@@ -140,7 +140,6 @@ nDPId's default when the service starts, and logged.
 | Field | Meaning |
 |---|---|
 | **Packet limit per flow** | Overall cap on packets libnDPI inspects per flow. |
-| **Flow direction detection** | Track which side initiated the flow. |
 | **Track payload** | Keep payload data per flow (needed by some heuristics/analysis features). |
 | **TCP ACK payload heuristic** | Also use ACK-carried payload for protocol detection. |
 | **Fully encrypted heuristic** | Flag traffic that looks fully encrypted (no discernible protocol handshake). |

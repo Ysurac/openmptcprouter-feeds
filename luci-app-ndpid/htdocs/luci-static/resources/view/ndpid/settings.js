@@ -296,13 +296,6 @@ return view.extend({
 		o.default = '32';
 		o.rmempty = false;
 
-		o = s.option(form.ListValue, 'flow_direction_detection', _('Flow direction detection'),
-			_('Not supported by the bundled libnDPI 5: this setting is ignored'));
-		o.value('enable',  _('Enable'));
-		o.value('disable', _('Disable'));
-		o.default = 'enable';
-		o.rmempty = false;
-
 		o = s.option(form.ListValue, 'flow_track_payload', _('Track payload'));
 		o.value('enable',  _('Enable'));
 		o.value('disable', _('Disable'));
