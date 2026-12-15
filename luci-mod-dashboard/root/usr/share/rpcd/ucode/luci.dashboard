@@ -2,10 +2,71 @@
 
 import { readfile } from 'fs';
 import * as uloop from 'uloop';
+import { connect } from 'ubus';
+import { cursor } from 'uci';
+import { start as start_temperature } from 'luci.dashboard.temperature';
+import { start as start_fan } from 'luci.dashboard.fan';
 
 const STEP = 5000, SLOTS = 60;
 
 let ring = [], seq = 0, timer;
+const bus = connect();
+
+// Observe one main-table default-route device. Prefer IPv4, then route metric;
+// break ties by device name so the result does not depend on dump order.
+function select_wan_device(interfaces) {
+	let best = null;
+	for (let iface in interfaces) {
+		if (!iface.up)
+			continue;
+		let name = iface.device;
+		if (!name || name == 'lo' || substr(name, 0, 1) == '@')
+			name = iface.l3_device;
+		if (!name || name == 'lo' || substr(name, 0, 1) == '@')
+			continue;
+
+		for (let route in iface.route ?? []) {
+			if (+route.mask != 0)
+				continue;
+			const family = route.target == '0.0.0.0' ? 4 : route.target == '::' ? 6 : 0;
+			if (!family)
+				continue;
+			// netifd omits route.table when it is inherited from the interface.
+			const table = route.table ?? (family == 4 ? iface.ip4table : iface.ip6table);
+			if (table && table != 254)
+				continue;
+			const metric = +(route.metric ?? iface.metric ?? 0);
+			if (!best || family < best.family ||
+			    (family == best.family && metric < best.metric) ||
+			    (family == best.family && metric == best.metric && name < best.device))
+				best = { device: name, family, metric };
+		}
+	}
+
+	// Use the configured carrier (including a VLAN) without walking to its
+	// physical parent, which may also carry LAN or IPTV traffic.
+	return best ? best.device : null;
+}
+
+// OMR WANs have no main-table default route and omrvpn has no route at all,
+// so the traffic is the sum of the multipath WANs. A WAN and its IPv6 alias
+// share one L3 device: count it once.
+function select_wan_devices(interfaces) {
+	const uci = cursor(), seen = {};
+	for (let iface in interfaces) {
+		const name = iface.l3_device;
+		if (iface.up && name && name != 'lo' &&
+		    index([ 'master', 'on', 'backup' ], uci.get('network', iface.interface, 'multipath')) >= 0)
+			seen[name] = true;
+	}
+
+	const devices = sort(keys(seen));
+	if (length(devices))
+		return devices;
+
+	const device = select_wan_device(interfaces);
+	return device ? [ device ] : [];
+}
 
 function now() {
 	const c = clock(true);
@@ -19,7 +80,16 @@ const id = trim(readfile('/proc/sys/kernel/random/uuid'));
 // Counters as the kernel has them. Whoever draws them takes the differences,
 // over the time between two samples on the clock they were read by.
 function sample() {
-	const t = now(), cpus = {}, net = {};
+	const cpus = {}, net = {};
+	let devices = [];
+	try {
+		const dump = bus.call('network.interface', 'dump');
+		if (type(dump?.interface) == 'array')
+			devices = select_wan_devices(dump.interface);
+	}
+	catch (e) {
+		warn(`luci.dashboard: traffic discovery: ${e}\n`);
+	}
 
 	for (let line in split(readfile('/proc/stat') ?? '', '\n')) {
 		if (substr(line, 0, 3) != 'cpu')
@@ -32,14 +102,27 @@ function sample() {
 
 	const mem = match(readfile('/proc/meminfo', 256) ?? '', /MemAvailable:\s+(\d+)/);
 
-	for (let line in slice(split(readfile('/proc/net/dev') ?? '', '\n'), 2)) {
-		const fields = split(trim(line), /[: ]+/);
+	// Only the selected WANs consume network history. Check their identity
+	// on both sides of the counter read to detect device recreation.
+	const before = {};
+	for (let device in devices)
+		before[device] = int(readfile(`/sys/class/net/${device}/ifindex`));
+	const t = now();
 
-		if (length(fields) > 9 && fields[0] != 'lo')
-			net[fields[0]] = [ +fields[1], +fields[9] ];
+	if (length(devices)) {
+		for (let line in slice(split(readfile('/proc/net/dev') ?? '', '\n'), 2)) {
+			const fields = split(trim(line), /[: ]+/);
+			if (length(fields) <= 9 || !(fields[0] in before))
+				continue;
+
+			const device = fields[0];
+			const after = int(readfile(`/sys/class/net/${device}/ifindex`));
+			net[device] = [ +fields[1], +fields[9],
+				after > 0 && after == before[device] ? after : null ];
+		}
 	}
 
-	push(ring, [ ++seq, t, cpus, mem ? +mem[1] * 1024 : null, net ]);
+	push(ring, [ ++seq, t, cpus, mem ? +mem[1] * 1024 : null, net, devices ]);
 
 	while (length(ring) > SLOTS)
 		shift(ring);
@@ -77,4 +160,8 @@ const methods = {
 	}
 };
 
-return { 'luci.dashboard': methods };
+return {
+	'luci.dashboard': methods,
+	'luci.dashboard.temperature': start_temperature(),
+	'luci.dashboard.fan': start_fan(),
+};
