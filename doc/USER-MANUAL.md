@@ -13,15 +13,23 @@ in this manual is configured through LuCI, which you reach by pointing a
 browser at the router's LAN address and logging in with your administrator
 account.
 
+The default **OMR** theme puts the menu in a sidebar on the left:
+Dashboard, Status, System, Services, Network, Proxy and VPN. The moon icon
+at the top right switches between light and dark mode. The screenshots in
+this manual were taken on a reference bench router with three WANs (two
+Ethernet lines and one LTE link), a server, and no Wi-Fi radio. Public
+addresses and credentials are masked.
+
 
 ---
 
 ## Table of contents
 
 - [Start here](#start-here): [Settings Wizard](#settings-wizard) · [Status overview](#status-overview) · [Dashboard](#dashboard)
-- [Network](#network): [Interfaces](#interfaces) · [MPTCP](#mptcp) · [DSCP](#dscp) · [SQM QoS](#sqm-qos) · [Quota](#quota) · [Wireless, Switch, Routing, DHCP, DNS, Diagnostics](#wireless-switch-routing-dhcp-dns-diagnostics) · [Cellular modems](#cellular-modems--mbim--modemmanager)
+- [Network](#network): [Interfaces](#interfaces) · [MPTCP](#mptcp) · [DSCP](#dscp) · [SQM QoS](#sqm-qos) · [Client speed limits](#client-speed-limits) · [Quota](#quota) · [Networks by usage](#networks-by-usage) · [Wireless, Switch, Routing, DHCP, DNS, Diagnostics](#wireless-switch-routing-dhcp-dns-diagnostics) · [Cellular modems](#cellular-modems--mbim--modemmanager)
 - [Bonded VPN links](#bonded-vpn-links): [DSVPN](#dsvpn) · [Glorytun TCP](#glorytun-tcp) · [Glorytun UDP](#glorytun-udp) · [MLVPN](#mlvpn) · [MQVPN](#mqvpn)
-- [Proxy & routing](#proxy--routing): [Shadowsocks-libev](#shadowsocks-libev) · [Shadowsocks-Rust](#shadowsocks-rust) · [OMR-Bypass](#omr-bypass)
+- [Proxy & routing](#proxy--routing): [Shadowsocks-libev](#shadowsocks-libev) · [Shadowsocks-Rust](#shadowsocks-rust) · [XRay and V2Ray](#xray-and-v2ray) · [OMR-Bypass](#omr-bypass)
+- [Filtering, parental control & reports](#filtering-parental-control--reports): [Ad blocking](#ad-blocking) · [Parental control](#parental-control) · [Traffic reports](#traffic-reports) · [Security scan](#security-scan)
 - [Monitoring & alerts](#monitoring--alerts): [OMR-Tracker Manager](#omr-tracker-manager) · [Interface Events](#interface-events) · [WAN Metrics](#wan-metrics) · [iPerf](#iperf) · [nDPId](#ndpid)
 - [System](#system): [Firewall](#firewall) · [High availability](#high-availability-vrrp) · [bpftune](#bpftune) · [E-Mail](#e-mail) · [Shutdown](#shutdown) · [SmartDNS](#smartdns) · [Sysupgrade](#sysupgrade)
 - [Appearance](#appearance): [Themes](#themes)
@@ -51,6 +59,7 @@ once.
 |---|---|
 | Server IP or hostname | The address of your VPS. Used for both the proxy and the VPN tunnel. |
 | Server username / Server key | Credentials used to fetch your personal settings and further keys automatically from the server's API. |
+| Server API certificate pin | The SHA-256 fingerprint of the server API's public key, printed at the end of the server installation. Left empty, the router trusts the key it sees on its first connection. Empty it after reinstalling the server. |
 | Set server as master | Marks this entry as the primary server — exactly one server can hold this role. |
 | Disable server | Temporarily turns this server entry off without deleting it. |
 | Add a new server | Adds another VPS entry, for multi-server setups. |
@@ -70,10 +79,10 @@ setup simple.
 | V2Ray/XRay UDP, XRay Transport | Also route UDP through V2Ray/XRay; choose its transport mode (TCP, gRPC, XHTTP). |
 | VPN key/password fields | One per installed VPN engine (Glorytun, DSVPN, MQVPN, MLVPN, UBOND, SoftEther) — normally filled in automatically from the server. |
 | Default VPN | Which VPN carries ICMP (and UDP, when Shadowsocks is the proxy): Glorytun TCP/UDP, DSVPN, MQVPN, MLVPN, UBOND, OpenVPN TCP, OpenVPN Bonding, SoftEther, or none. |
-| MQVPN scheduler / MQVPN port | Weighted Load Balancing or Minimum RTT; the UDP port of the MQVPN server (useful when other UDP ports are blocked, e.g. 443). |
+| MQVPN scheduler / MQVPN port | How MQVPN spreads traffic over the WANs (Minimum RTT by default; the same list as on the [MQVPN](#mqvpn) page); the UDP port of the MQVPN server (useful when other UDP ports are blocked, e.g. 443). |
 | VXLAN / VXLAN mode / VXLAN bridge interface | Optionally build a VXLAN tunnel over the VPN — Layer 3 for a routed point-to-point link, or Layer 2 to bridge it straight into your LAN. |
-| MPTCP over VPN | Wraps Multipath TCP inside OpenVPN or WireGuard, for ISPs that block MPTCP directly. |
-| Country | World / China / Europe / USA / Custom — for China this switches to reachable DNS servers and disables DNSSEC. |
+| MPTCP over VPN | Wraps Multipath TCP inside OpenVPN, WireGuard (default) or AmneziaWG, for ISPs that block MPTCP directly. |
+| Country | World / China / Europe / France / USA / Custom — for China this switches to reachable DNS servers and disables DNSSEC. |
 
 **Step 3 — LAN interfaces**
 
@@ -158,15 +167,24 @@ https://<router-ip>/cgi-bin/luci/admin/dashboard
 
 ![Dashboard](images/dashboard.png)
 
-A live home screen made of auto-refreshing widgets, with nothing to
-configure.
+A live home screen that refreshes itself, with nothing to configure.
 
-| Panel | Shows |
+Four summary cards sit at the top: **Internet** (connected or not, with the
+public IPv4), **Uptime** (with the hardware model), **CPU usage** and
+**Memory**. Below them, two charts cover the last five minutes: **WAN
+traffic** (download and upload over all WANs) and **System load** (CPU and
+memory).
+
+The tabs underneath hold the details:
+
+| Tab | Shows |
 |---|---|
-| Internet & Server | Server version, load average, uptime, traffic used (proxy / VPN / total); whether IPv4 and IPv6 are up, with their addresses. |
+| Internet | Server version, load average, uptime, traffic used (proxy / VPN / total); whether IPv4 and IPv6 are up, with their addresses. |
 | System | Router uptime, local time, load average, kernel version, hardware model, CPU architecture, firmware version. |
+| Resources | CPU usage, load average (1, 5 and 15 minutes), memory, buffered/cached and swap use. |
 | DHCP Devices | Every device on your LAN, with hostname, IP address and MAC address (shown when a DHCP server is running). |
-| Wireless | Per radio: SSID, active state, channel, bitrate, BSSID, encryption, client count — plus a live table of connected Wi-Fi clients with signal and speed. |
+| Wireless | Per radio: SSID, band, channel, bitrate, BSSID, encryption, client count, plus a live table of connected Wi-Fi clients with signal and speed. Only shown on a router with Wi-Fi. |
+| Layout | Choose and order the status cards, live charts and detail tabs by dragging them. An empty list shows the defaults. |
 
 
 ---
@@ -198,6 +216,11 @@ bonding:
 | Additional latency | An artificial delay (ms) added to the interface, useful for balancing very asymmetric links. |
 | Override IPv4/IPv6 routing table | Pick a specific routing table for this interface instead of the default. |
 
+The **Protocol** list of a new interface also offers **AmneziaWG**, a
+WireGuard variant whose packets are harder for a censor to recognise. Its
+page is the WireGuard one (private key, listen port, peers) plus the
+obfuscation parameters, which must match on both ends.
+
 ### MPTCP
 
 ```
@@ -207,9 +230,9 @@ https://<router-ip>/cgi-bin/luci/admin/network/mptcp/mptcp
 ![MPTCP settings](images/mptcp.png)
 
 The control centre for Multipath TCP itself — the technology that combines
-your WANs into one resilient connection. Seven tabs: MPTCP, Diagnostics,
+your WANs into one resilient connection. Eight tabs: MPTCP, Diagnostics,
 DSCP / Weight Routing, Bandwidth, Established connections, MPTCP Fullmesh,
-and MPTCP monitoring.
+MPTCP monitoring, and MPTCP Support Check.
 
 **Tab: MPTCP — global settings**
 
@@ -217,7 +240,7 @@ and MPTCP monitoring.
 |---|---|
 | Multipath TCP checksum | Adds a checksum to multipath data so corrupted/tampered traffic is detected. Leave on unless you have a specific reason not to. |
 | Path-manager | How the router builds extra paths (subflows) to the far end. `fullmesh` (default) connects every WAN to every available remote address; older systems also offer ndiffports, binder, netlink. |
-| Scheduler | Decides which WAN carries each piece of data. Depending on your device: BPF schedulers (default-like, duplicate-on-every-WAN, always-first-WAN, round-robin) or, on older systems, round-robin/redundant/BLEST/ECF. |
+| Scheduler | Decides which WAN carries each piece of data. `default` suits most setups. Depending on your device, BPF schedulers add: `bpf_burst` (same as default), `bpf_red` (every packet on every WAN), `bpf_first` (always the first WAN), `bpf_rr` (round-robin), `bpf_ecf` and `bpf_blest` (the fastest WAN first, a slower one only when it doesn't hold the data back), `bpf_overflow` (WANs filled in weight order), and the DSCP and weight schedulers. Older systems offer round-robin, redundant, BLEST and ECF instead. If the chosen scheduler can't be loaded, the page says which one the kernel is actually using. |
 | Mirror DSCP/weight pins to gateway | Only shown with a DSCP or weighted scheduler selected. Applies your per-traffic-class WAN choice to downloads from the gateway too, not just uploads. |
 | Congestion Control | The algorithm managing how fast the router ramps up sending speed (default `cubic`). |
 | Path Manager type | Built-in ("in-kernel", default) or external ("userspace"). Leave on default unless you know you need the userspace path manager. |
@@ -251,12 +274,13 @@ https://<router-ip>/cgi-bin/luci/admin/network/mptcp/mptcp_diagnostics
 
 ![MPTCP Diagnostics](images/mptcp-diagnostics.png)
 
-A live, auto-refreshing troubleshooting dashboard, nothing to configure: a
-plain-language list of detected issues (falling back to single-path, WAN
-paths going silent), a table confirming each MPTCP-enabled WAN actually
-has a working endpoint, a summary of current kernel MPTCP settings, and a
-detailed protocol-counter table (handshakes, path-joins, retransmissions,
-resets) with plain explanations.
+A live troubleshooting dashboard that refreshes every 15 seconds, with
+nothing to configure: a plain-language list of detected issues (falling
+back to single-path, WAN paths going silent, receive-queue pruning, reset
+storms), a table confirming each MPTCP-enabled WAN actually has a working
+endpoint, the live subflows on each WAN, a summary of current kernel MPTCP
+settings, and a detailed protocol-counter table (handshakes, path-joins,
+retransmissions, resets) with plain explanations.
 
 **Tab: DSCP / Weight Routing**
 
@@ -276,6 +300,10 @@ Four read-only, auto-refreshing views: live per-WAN and combined bandwidth
 graphs; the list of multipath sessions currently open; a map of which
 address pairs currently have a subflow built between them; and a raw dump
 of low-level MPTCP kernel counters for deep troubleshooting.
+
+**MPTCP Support Check** tests, WAN by WAN, whether MPTCP actually works
+between that WAN and your server. Use it when a link never seems to join
+the aggregation: a provider that strips MPTCP shows up here.
 
 
 *Deeper technical detail: [MPTCP user guide](../luci-app-mptcp/docs/mptcp-guide.md).*
@@ -377,6 +405,28 @@ Overhead** value.
 
 *Deeper technical detail: [SQM QoS user guide](../luci-app-sqm-autorate/docs/sqm-guide.md).*
 
+### Client speed limits
+
+```
+https://<router-ip>/cgi-bin/luci/admin/network/eqos
+```
+
+![Client speed limits](images/eqos.png)
+
+Caps the download and upload speed of individual LAN devices, for example
+so that one console update can't take the whole line.
+
+| Field | Meaning |
+|---|---|
+| Enable | Turns the limits on. |
+| Networks | Which LAN networks' clients can be limited. A network whose device already has SQM enabled is skipped. |
+| Client | A MAC address (covers every IPv4 and IPv6 address of that device), an IP address, or a subnet. |
+| Download / Upload (Mbit/s) | The cap in each direction; empty means unlimited. |
+| Comment | A note for your own reference. |
+
+A warning appears when hardware flow offloading is on in the firewall:
+offloaded connections bypass the limits.
+
 ### Quota
 
 ```
@@ -416,6 +466,34 @@ against the cap, and status badges (Disabled, Exceeded, Throttled).
 > remaining data for the month at a glance.
 
 *Deeper technical detail: [Quota user guide](../luci-app-omr-quota/docs/quota-guide.md).*
+
+### Networks by usage
+
+```
+https://<router-ip>/cgi-bin/luci/admin/network/omr-networks
+```
+
+![Networks by usage](images/omr-networks.png)
+
+*The reference bench has no Wi-Fi radio and no free port, so the page only
+shows its warning and an empty list.*
+
+Creates an isolated network in one step: its own subnet, DHCP and firewall
+zone, on Wi-Fi and/or on ports. Its devices reach the Internet through the
+aggregated connection, like the LAN, but they can't reach the LAN or the
+router itself, apart from DHCP and DNS.
+
+| Field | Meaning |
+|---|---|
+| Usage | **Guest** (Internet only; Wi-Fi clients can't see each other), **IoT** (Internet only; the LAN can still reach these devices), **Kids** (Internet only; meant as a target for [parental control](#parental-control) rules), or **Gaming** (Internet only; its traffic gets priority with DSCP CS4, and UPnP, when enabled, can open its ports). |
+| Wi-Fi radios / SSID / Encryption / Wi-Fi key | The radios that broadcast this network, its name and its security; choose none for a wired-only network. |
+| Ports | LAN ports moved to this network. The LAN always keeps at least one port, and gets its ports back when this network is deleted. A VLAN device (for a managed switch, or an access point with several SSIDs) can be used instead of a port. |
+
+**Networks created here** lists what the page made, each with a delete
+button that removes the network with its Wi-Fi, DHCP and firewall settings.
+
+> **In practice** — make a Guest network for visitors' phones, or an IoT
+> network for smart plugs and cameras, without touching the firewall by hand.
 
 ### Wireless, Switch, Routing, DHCP, DNS, Diagnostics
 
@@ -472,6 +550,12 @@ Status → **Cellular Network** shows a live, read-only overview per
 detected modem: Modem Info (manufacturer, model, IMEI, power/connection
 state), Network Registration (technology, operator, signal bars), Cell
 Location, and SIMs (active slot, operator, ICCID/IMSI).
+
+**Modem → SMS** (from `luci-app-sms-tool`, for modems with an AT command
+port) reads, sends and deletes text messages on the SIM, sends USSD codes
+(such as a balance check) and raw AT commands, and can forward incoming
+messages by mail, to a web hook (as JSON), or by SMS to another number.
+*Not shown here: the reference bench has no modem.*
 
 > **In practice** — pick MBIM or ModemManager as the Protocol when adding
 > a cellular modem as a WAN; fill in the APN and PIN at minimum.
@@ -614,7 +698,7 @@ user guide linked below for the full breakdown.
 
 | Field | Meaning |
 |---|---|
-| Scheduler | Weighted Load Balancing, Weighted Load Balancing with UDP pinning, Minimum RTT, Weighted RTT, Weighted Round Robin, Backup, Backup with FEC, RAP, or Redundant. |
+| Scheduler | Weighted Load Balancing, Weighted Load Balancing with UDP pinning, Minimum RTT, Weighted RTT, Weighted Round Robin, Backup, Backup with FEC, RAP, Redundant, or DSCP (by traffic class). |
 | Congestion control | BBR2 (default), BBR, CUBIC, New Reno, Copa, Unlimited, or None. |
 | Auto WAN | On by default: automatically bonds every WAN; turn off to hand-pick Paths vs Backup paths. |
 | FEC (Forward Error Correction) | Sends redundant data alongside your traffic so some lost packets can be reconstructed without a resend. |
@@ -653,12 +737,13 @@ user guide linked below for the full breakdown.
 ## Proxy & routing
 
 These services decide *which* traffic gets tunnelled to your VPS at all,
-and how it's load-balanced once it gets there.
+and how it's load-balanced once it gets there. The proxies have their own
+**Proxy** menu; OMR-Bypass is under **Services**.
 
 ### Shadowsocks-libev
 
 ```
-https://<router-ip>/cgi-bin/luci/admin/services/shadowsocks-libev
+https://<router-ip>/cgi-bin/luci/admin/proxy/shadowsocks-libev
 ```
 
 ![Shadowsocks-libev](images/ss-libev.png)
@@ -700,7 +785,7 @@ transparent-redirect instance. Logic: a packet's source is checked first
 ### Shadowsocks-Rust
 
 ```
-https://<router-ip>/cgi-bin/luci/admin/services/shadowsocks-rust
+https://<router-ip>/cgi-bin/luci/admin/proxy/shadowsocks-rust
 ```
 
 ![Shadowsocks-Rust](images/ss-rust.png)
@@ -716,7 +801,30 @@ same three-tab structure. Differences worth noting:
 
 Redir Rules is identical to Shadowsocks-libev's version above.
 
-> **In practice** — Choose Rust when for its performance.
+> **In practice** — choose Rust for its performance.
+
+### XRay and V2Ray
+
+```
+https://<router-ip>/cgi-bin/luci/admin/proxy/xray/general
+https://<router-ip>/cgi-bin/luci/admin/proxy/v2ray/general
+```
+
+![XRay](images/xray.png)
+
+The configuration editors of the two other proxy engines the wizard can
+choose as **Default Proxy**. The two pages are built the same way, with
+seven tabs. The wizard already fills them in from your server; edit them
+only for a setup it doesn't cover.
+
+| Tab | What it's for |
+|---|---|
+| General | Running status, on/off, log level and files, a memory cap, the location of the geoip/geosite files, an optional raw JSON config file that replaces everything built from these pages, and the statistics API. |
+| Inbounds | Listeners that accept connections (tag, address, port, protocol). Only those marked Active reach the running configuration. |
+| Outbounds | Where traffic goes out: protocol (VLESS, VMess, Trojan, SOCKS, VLESS REALITY…), TLS settings, chaining through another outbound, and multiplexing. |
+| Routing | The domain strategy and an ordered list of rules matching domain, IP, port, network, source, user, inbound tag or sniffed protocol. |
+| DNS · Policy | The proxy's own DNS servers and static hosts; per-level timeouts, buffer size and traffic statistics. |
+| Reverse | On current XRay, turns on the VLESS reverse bridge to the VPS that carries the port forwards. The bridge/portal lists only apply to old versions. |
 
 ### OMR-Bypass
 
@@ -727,14 +835,22 @@ https://<router-ip>/cgi-bin/luci/admin/services/omr-bypass
 ![OMR-Bypass](images/omr-bypass.png)
 
 Defines traffic that should skip the router's normal behaviour of
-tunnelling everything to the VPS. A small **Global settings** box at the
-top controls **Bypassed domains IP refresh**: since domain-based rules
-work by resolving each domain to an IP, the router periodically
-re-checks whether that IP changed — this picks what hour that runs (or
-every hour), since it can briefly interrupt existing connections if an
-IP actually changed. Below that are nine independent rule tabs, each
-individually enable-able. Domain-based rules only work if client devices
-use the router itself as their DNS server.
+tunnelling everything to the VPS. Two tabs: **Bypass Rules** and **DPI
+Flows** (the [nDPId](#ndpid) live flow table, handy to find the name of a
+protocol to bypass). Domain-based rules only work if client devices use
+the router itself as their DNS server.
+
+**Global settings**
+
+| Field | Meaning |
+|---|---|
+| Bypassed domains IP refresh | Domain rules work by resolving each domain to an IP, so the router re-checks the IPs once a day (02:00 by default), at another hour, or every hour. A refresh can briefly interrupt connections if an IP actually changed. |
+| Protocols database update / URL | How often the database of protocols and services used by the rules is downloaded again, and from where (empty: the OpenMPTCProuter server). A download is only used when it is a valid database. |
+| ASN prefixes update | How often the address blocks of the ASNs in your rules are fetched again from RIPE. |
+| Reset connections detected late | nDPI sometimes recognises a protocol only after its connection has already gone through the proxy. With this on, such a TCP connection is reset so the client reconnects and the new connection is bypassed; the application sees the connection drop once. |
+
+Below that come eleven independent rule tables, each rule individually
+enable-able.
 
 **What "Output interface" does to matched traffic**
 
@@ -747,15 +863,17 @@ use the router itself as their DNS server.
 | Failback | If the chosen output interface goes down, automatically switches to an alternate. |
 | DSCP marking | Independently tags matched packets with a QoS priority. |
 
-**The eight ways to identify traffic**
+**The eleven ways to identify traffic**
 
 | Rule type | Matches by |
 |---|---|
 | Domains | Destination domain name; depends on the router seeing the DNS lookup. |
 | IPs and Networks | Destination IP or subnet directly — no DNS dependency. |
 | Ports destination / Ports source | Destination port, or originating source port, and protocol. |
+| DSCP | Traffic arriving from the LAN with a DSCP value the device already set (a value set by this router is not matched). |
 | MAC-Address | All traffic from one client device, by its hardware address. |
 | Source LAN IP address or network | Traffic from a specific local device or subnet. |
+| Source interface policies | Everything entering the router on a given local interface, sent directly out of an ordered list of WANs: the first one that is up is used, the next one takes over when it fails (as seen by OMR-Tracker), and the preferred one comes back once it recovers. Destination rules above still win. |
 | ASN | Any destination belonging to a given provider's/cloud service's entire network block. |
 | Protocols and services | The actual application detected via deep packet inspection (nDPI). |
 | Protocol categories | The same DPI detection, but matching a whole category at once. |
@@ -765,6 +883,148 @@ use the router itself as their DNS server.
 > should never be tunnelled, or a whole category of DPI-detected traffic.
 
 *Deeper technical detail: [OMR-Bypass user guide](../luci-app-omr-bypass/docs/bypass-guide.md).*
+
+---
+
+## Filtering, parental control & reports
+
+Pages for a home or small-office network: block ads and dangerous sites,
+set rules for the children's devices, see who uses the connection, and
+check the router's own security settings.
+
+### Ad blocking
+
+```
+https://<router-ip>/cgi-bin/luci/admin/status/omr-adblock
+https://<router-ip>/cgi-bin/luci/admin/services/omr-adblock/settings
+```
+
+![Ad blocking dashboard](images/omr-adblock.png)
+
+*Ad blocking is turned off on the reference bench, so its dashboard is
+empty.*
+
+Blocks ads, trackers and malware domains for every device that uses the
+router as its DNS server. The lists are downloaded, merged and kept
+compressed in RAM; the router's DNS server (dnsmasq) loads them when it
+starts.
+
+**Status → Ad blocking** is the dashboard: DNS queries and the share
+blocked over the last hours, the number of domains in the blocklist,
+queries per hour, and the top queried domains, top blocked domains and top
+clients. A **Client** selector narrows it all to one device. The
+statistics are kept in RAM and start again after a reboot.
+
+**Services → Ad blocking** has three tabs:
+
+![Ad blocking lists](images/omr-adblock-lists.png)
+
+| Tab | What it's for |
+|---|---|
+| Settings | Enable; **Force the router DNS** (devices that ask another DNS server on port 53 get the router's answer, and DNS over TLS/QUIC on port 853 is refused, so they can't go around the filter); the **update schedule** of the lists (a cron time); query statistics and how long to keep them (up to a week); keeping a copy of the blocklist on flash so it's active at boot before the network is up; and download tuning. A status box shows the state of the last update and the RAM used. |
+| Lists | Blocklists and allowlists. Add lists from a built-in catalog (searchable, with a size for each), or your own by URL or local file: hosts files, plain domain lists (with `*.` wildcards), dnsmasq files and the domain rules of Adblock Plus lists are understood. **Security preset** adds malware, phishing and scam lists; **Family preset** adds adult content, gambling, and search engines without SafeSearch. |
+| Domains | Domains allowed or blocked by hand, on top of the lists, and a **Check a domain** box that searches the loaded blocklist or the downloaded lists for a domain, with **Allow** and **Block** buttons that take effect at once, without downloading the lists again. Two switches also block the Firefox canary domain (so Firefox doesn't turn on its own DNS over HTTPS) and the iCloud Private Relay domains (which would bypass the blocklist). |
+
+> **In practice** — enable it, apply the Security preset (or the Family
+> one), turn on Force the router DNS, and Save & Apply.
+
+### Parental control
+
+```
+https://<router-ip>/cgi-bin/luci/admin/services/omr-parental
+```
+
+![Parental control](images/omr-parental.png)
+
+Rules that limit when and how the children's devices use the Internet.
+Each rule targets devices (by MAC address) and/or whole networks, such as
+a Kids network made in [Networks by usage](#networks-by-usage). The
+router itself (DNS, DHCP, this web interface) always stays reachable.
+
+**General settings**
+
+| Field | Meaning |
+|---|---|
+| Enable | Turns parental control on. |
+| Activity threshold | Packets a device must send in a minute for that minute to count against its daily limit (default 100). Lower counts an idle phone's background traffic; higher misses light use. |
+| Request page | Lets a blocked device open a page on the router that says why it's blocked and ask for more time or for a site. Requests appear at the top of this page; a time request gives access back for that long, and a site request adds the site to the rule's allowed sites. |
+| Alerts | Log, and optionally mail, when a daily limit is used up, a request arrives, or a blocked site is visited. |
+
+**Rules**
+
+| Field | Meaning |
+|---|---|
+| Name / Devices / Networks | Who the rule applies to. |
+| Days / Blocked from / Blocked until | A time window when access is cut, on the chosen days (every day when none is chosen). A window that ends before it starts runs past midnight. |
+| Daily limit (min) | Minutes of Internet use per day; access is cut once they are used. |
+| Blocked applications / categories | Applications (blocked by the addresses their domains resolve to) and categories of sites: adult content, gambling, dating, social networks, chat, games, streaming, shopping, AI, violence, drugs, piracy, scams, malware, and VPNs/proxies/encrypted DNS (ways around the filter). |
+| Blocked sites / Allowed sites | Domains always blocked, or never blocked; a domain covers its subdomains. |
+| SafeSearch | Forces the safe results of Google, YouTube (restricted mode), Bing, DuckDuckGo, Brave and Yandex. |
+| Log the sites visited | Records the domains these devices ask for, for the rule's report. |
+
+The rules table also shows **Today** (minutes used), a **Reward** button
+(more minutes for today), **Pause** (cut access now, for a while or until
+resumed), and a **Report** with Internet time per day, blocked sites, and
+sites visited over the last 7 days.
+
+Site and category blocking works through the router's DNS: the devices
+must use it (turn on *Force the router DNS* in Ad blocking), and a browser
+with its own DNS over HTTPS escapes it unless the "VPNs, proxies and
+encrypted DNS" category is blocked too.
+
+> **In practice** — create one rule per child with their devices, a
+> bedtime window and a daily limit, then turn on the request page so they
+> can ask instead of guessing why the Internet stopped.
+
+### Traffic reports
+
+```
+https://<router-ip>/cgi-bin/luci/admin/status/omr-reports/live
+```
+
+![Traffic reports, live](images/omr-reports.png)
+
+Who and what uses the connection: traffic per LAN device, per application
+and per website, as detected by [nDPId](#ndpid) on the LAN interfaces it
+monitors. Devices are known by their MAC address; a click on the pencil
+next to one gives it a name, stored as its DHCP static lease name so every
+page shows it. Traffic handled by flow offloading (Network → Firewall) is
+not seen.
+
+| Tab | Shows |
+|---|---|
+| Live | Download and upload of the whole LAN over the last 10 minutes, and each device's current rate and share of the download, updated every 5 seconds. |
+| History | The last 24 hours minute by minute, or 7 or 30 days hour by hour, in either direction. Click the chart to see which devices used that hour. Once the WAN speeds are set in the wizard, the moments the line was saturated are marked. |
+| Reports | Settings (enable, storage directory, save interval, how many months to keep, and an optional daily, weekly or monthly summary by mail) and the reports themselves: traffic per period, per device, per application and per website. Websites are kept for 31 days; older days keep only their monthly totals. |
+
+![Traffic reports, history](images/omr-reports-history.png)
+
+> **In practice** — enable it in the Reports tab, store it on a USB disk
+> if the router's flash is small, and use History to find out who was
+> downloading when the line felt slow.
+
+### Security scan
+
+```
+https://<router-ip>/cgi-bin/luci/admin/status/omr-security-scan
+```
+
+![Security scan](images/omr-security-scan.png)
+
+Press **Scan** to check the router's settings for common weaknesses. The
+scan only reads the configuration and changes nothing. Each check is
+marked Risk, Warning or OK, with what to do and a link to the right
+settings page.
+
+The checks: the root password; SSH reachable from the Internet; SSH
+letting root in without a password; the web interface reachable from the
+Internet; HTTPS for the web interface; the WAN firewall zones; Wi-Fi
+encryption and WPS; UPnP secure mode; DNS rebinding protection; ports
+forwarded from the Internet (and DMZ); the certificate pin of each server
+API; and the age of the firmware.
+
+*The reference bench has no root password, which is why the scan above
+reports two risks.*
 
 ---
 
@@ -844,10 +1104,6 @@ https://<router-ip>/cgi-bin/luci/admin/services/omr-tracker/metrics
 
 ![WAN Metrics](images/omr-tracker-metrics.png)
 
-*The screenshot above shows the page's current empty state on the
-reference bench (no metrics have been sent/stored yet) — normally it fills
-with one live card per connection.*
-
 A live performance dashboard, refreshing every 5 seconds, grouped into
 sections per connection:
 
@@ -909,8 +1165,8 @@ https://<router-ip>/cgi-bin/luci/admin/services/ndpid
 
 ![nDPId](images/ndpid.png)
 
-*The screenshot above shows nDPId currently stopped on the reference
-bench — start it under the Settings tab to see live flows.*
+*On the reference bench nDPId runs but its flow tracker is stopped, so the
+table above is empty.*
 
 Deep packet inspection: identifies which application or protocol is
 generating traffic, feeding both this page and OMR-Bypass's protocol-based
@@ -992,7 +1248,9 @@ once and never stored. The app must be installed on every router.
 The **Status** table at the top shows which role this router holds, its
 live VRRP state (`MASTER` holds the virtual IP), and the result of the
 last configuration sync with each peer. **Test peer connections** checks
-the other routers without changing anything.
+the other routers without changing anything. **Generate sync key** creates
+the SSH key the configuration sync uses, if it is missing (deploying
+normally creates and exchanges it by itself).
 
 Each router keeps its own WAN and VPS configuration — those are never
 synchronized, and each router needs its own VPS user. Established
@@ -1121,8 +1379,9 @@ backup/restore built into the process.
 
 ## Appearance
 
-Switched from **System → System → Language and Style**. Purely cosmetic —
-changing themes never affects network settings or router behaviour.
+Switched with **Design** under **System → System → Language and Style**.
+Purely cosmetic — changing themes never affects network settings or
+router behaviour.
 
 ### Themes
 
@@ -1134,26 +1393,27 @@ https://<router-ip>/cgi-bin/luci/admin/system/system
 
 | Theme | Style |
 |---|---|
-| openmptcprouter (default) | The project's own branded default theme, based on the classic LuCI Bootstrap look, showing the OMR logo and update status in its header. |
-| openwrt-2020 | Upstream OpenWrt's own current default — a clean, modern blue/white look. |
-| argon | A polished community theme with light/dark mode (automatic or manual) and a customisable login-screen background, including video wallpapers. |
-| design | Optimised for mobile, with a bottom navigation bar and an app-like feel for adding the router's UI to a phone's home screen. |
-| alpha (beta) | A Bootstrap/Material-inspired theme still in beta, with extra options — background blur, overlay colour, and up to three custom quick-nav shortcut links. |
+| OMR (default) | The project's current theme, used for every screenshot in this manual: menu in a left sidebar, a breadcrumb at the top, and a moon icon that switches between light and dark mode (following the device's own setting until you choose). **OMR Dark** and **OMR Light** pin one mode. Selected automatically on first boot, unless you had already picked another theme. |
+| OpenMPTCProuter | The previous default, based on the classic LuCI Bootstrap look, with the OMR logo and update status in its top menu bar. |
+| OpenWrt2020 | Upstream OpenWrt's own current default — a clean, modern blue/white look. |
+| Bootstrap, Material | Upstream OpenWrt themes, each with Dark and Light variants. |
+| Argon | A polished community theme with light/dark mode (automatic or manual) and a customisable login-screen background, including video wallpapers. |
+| Design | Optimised for mobile, with a bottom navigation bar and an app-like feel for adding the router's UI to a phone's home screen. |
+| Alpha (beta) | A Bootstrap/Material-inspired theme still in beta, with extra options — background blur, overlay colour, and up to three custom quick-nav shortcut links. |
 
-> **In practice** — pick whichever look you prefer. `openmptcprouter` is
-> the recommended default, `openwrt-2020` matches stock OpenWrt, and the
-> rest are community themes offering dark mode, a mobile-first layout, or
-> extra customisation.
+> **In practice** — pick whichever look you prefer. OMR is the recommended
+> default, OpenWrt2020 matches stock OpenWrt, and the rest are community
+> themes offering a mobile-first layout or extra customisation.
 
 ---
 
 ## A note on completeness
 
-This manual sticks to plain language and covers every page that's
-currently **committed** to `openmptcprouter-feeds` (see the intro at the
-top) — it deliberately leaves out the many experimental apps still only
-in the working tree, and keeps field descriptions short rather than
-exhaustive.
+This manual sticks to plain language and covers the pages of the
+`openmptcprouter-feeds` packages installed on the reference bench (as of
+December 2026, firmware v0.66 on kernel 7.3). It leaves out pages that
+are standard OpenWrt or that need hardware the bench lacks, and keeps
+field descriptions short rather than exhaustive.
 
 Most of the apps above also carry their own, more technical guide in
 their package's own `docs/` folder — written against the actual source
@@ -1180,11 +1440,15 @@ manual's summary isn't enough:
 | [nDPId](#ndpid) | [luci-app-ndpid/docs/ndpid-guide.md](../luci-app-ndpid/docs/ndpid-guide.md) |
 | [High availability (VRRP)](#high-availability-vrrp) | [luci-app-keepalived-ha/docs/ha-guide.md](../luci-app-keepalived-ha/docs/ha-guide.md) |
 
+The pages added in this edition (Client speed limits, Networks by usage,
+XRay and V2Ray, Ad blocking, Parental control, Traffic reports, Security
+scan) have no separate guide yet: this manual is their documentation.
+
 Three more user guides exist for pages this manual doesn't have a
 dedicated section for yet:
 
 - **Advanced Settings** (`admin/system/openmptcprouter/settings`) — TCP/kernel tuning, feature toggles, obfuscation, hardware offload, per-server port redirection: [luci-app-openmptcprouter/docs/settings-guide.md](../luci-app-openmptcprouter/docs/settings-guide.md)
-- **Backup** (`admin/system/openmptcprouter/backup`) — full router-config backup/restore against your VPS: [luci-app-openmptcprouter/docs/backup-guide.md](../luci-app-openmptcprouter/docs/backup-guide.md)
+- **Backup on server** (`admin/system/openmptcprouter/backup`) — full router-config backup/restore against your VPS: [luci-app-openmptcprouter/docs/backup-guide.md](../luci-app-openmptcprouter/docs/backup-guide.md)
 - **Show all settings** (`admin/system/openmptcprouter/debug`) — a raw, read-only dump of the entire UCI configuration, for troubleshooting: [luci-app-openmptcprouter/docs/debug-guide.md](../luci-app-openmptcprouter/docs/debug-guide.md)
 
 
