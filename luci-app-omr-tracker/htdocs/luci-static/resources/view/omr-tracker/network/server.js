@@ -149,20 +149,18 @@ return view.extend({
 		o.value('4');
 		o.value('5');
 		o.modalonly = true;
-/*
-		// The server tracker gets none of these: the init script never
-		// passed them, and its quality code (one ping, a global previous
-		// status) would not do what they say
+
+		// Measured with ping whatever the tracking method, per server and
+		// averaged over the checks. The defaults are the tracker's.
 		o = s.option(form.Flag, 'check_quality', _('Check link quality'),
 			_('Use latency and packet loss thresholds to detect degraded server connectivity.'));
-		o.depends('type', 'ping');
-		o.depends('type', 'apiping');
 		o.default = false;
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'failure_latency', _('Failure latency [ms]'),
 			_('Latency above this value is treated as a failure while quality checks are enabled.'));
 		o.depends('check_quality', '1');
+		o.retain = true;
 		o.default = '1000';
 		o.value('25');
 		o.value('50');
@@ -177,6 +175,7 @@ return view.extend({
 		o = s.option(form.Value, 'failure_loss', _('Failure packet loss [%]'),
 			_('Packet loss above this percentage is treated as a failure.'));
 		o.depends('check_quality', '1');
+		o.retain = true;
 		o.default = '40';
 		o.value('2');
 		o.value('5');
@@ -188,6 +187,7 @@ return view.extend({
 		o = s.option(form.Value, 'recovery_latency', _('Recovery latency [ms]'),
 			_('Latency must fall below this value before the server is considered healthy again.'));
 		o.depends('check_quality', '1');
+		o.retain = true;
 		o.default = '500';
 		o.value('25');
 		o.value('50');
@@ -202,6 +202,7 @@ return view.extend({
 		o = s.option(form.Value, 'recovery_loss', _('Recovery packet loss [%]'),
 			_('Packet loss must fall below this percentage before the server is considered healthy again.'));
 		o.depends('check_quality', '1');
+		o.retain = true;
 		o.default = '10';
 		o.value('2');
 		o.value('5');
@@ -209,7 +210,33 @@ return view.extend({
 		o.value('20');
 		o.value('25');
 		o.modalonly = true;
-*/
+
+		o = s.option(form.Flag, 'closest', _('Use the closest server'),
+			_('Use the server with the lowest latency, master or backup, among those that answer. The backup servers are measured by the backup server check.'));
+		o.default = false;
+		o.modalonly = true;
+
+		o = s.option(form.Value, 'closest_gap', _('Minimum latency gap [ms]'),
+			_('How much lower the latency of another server must be to move to it.'));
+		o.depends('closest', '1');
+		o.retain = true;
+		o.datatype = 'uinteger';
+		o.default = '20';
+		o.modalonly = true;
+
+		o = s.option(form.Value, 'closest_duration', _('Minimum duration [s]'),
+			_('How long another server must stay that much closer before the router moves to it. Changing server restarts the proxy and the VPNs, which drops the open connections.'));
+		o.depends('closest', '1');
+		o.retain = true;
+		o.datatype = 'uinteger';
+		o.default = '300';
+		o.value('60', _('%d minute').format('1'));
+		o.value('300', _('%d minutes').format('5'));
+		o.value('900', _('%d minutes').format('15'));
+		o.value('1800', _('%d minutes').format('30'));
+		o.value('3600', _('%d hour').format('1'));
+		o.modalonly = true;
+
 		o = s.option(form.ListValue, "timeout", _("Test timeout"),
 			_('Maximum time to wait for each API or ping test before it is counted as failed.'));
 		inheritValue(o, '5');

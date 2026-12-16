@@ -62,29 +62,6 @@ _ping_server_intf() {
 				[ -n "$latency" ] && OMR_TRACKER_LATENCY="$latency"
 				OMR_TRACKER_LOSS="$loss"
 				server_ping=true
-				if [ "$OMR_TRACKER_CHECK_QUALITY" = "1" ]; then
-					if [ "$OMR_TRACKER_PREV_STATUS" = "OK" ]; then
-						if [ -n "$OMR_TRACKER_LOSS" ] && [ -n "$OMR_TRACKER_FAILURE_LOSS" ] && [ "$OMR_TRACKER_LOSS" -ge "$OMR_TRACKER_FAILURE_LOSS" ]; then
-							OMR_TRACKER_STATUS="ERROR"
-							OMR_TRACKER_STATUS_MSG="Packet loss is $OMR_TRACKER_LOSS this is more than failure limit defined at $OMR_TRACKER_FAILURE_LOSS"
-							server_ping=false
-						elif [ -n "$OMR_TRACKER_LATENCY" ] && [ -n "$OMR_TRACKER_FAILURE_LATENCY" ] && [ "$OMR_TRACKER_LATENCY" -ge "$OMR_TRACKER_FAILURE_LATENCY" ]; then
-							OMR_TRACKER_STATUS="ERROR"
-							OMR_TRACKER_STATUS_MSG="Latency is $OMR_TRACKER_LATENCY this is more than failure limit defined at $OMR_TRACKER_FAILURE_LATENCY"
-							server_ping=false
-						fi
-					elif [ "$OMR_TRACKER_PREV_STATUS" = "ERROR" ]; then
-						if [ -n "$OMR_TRACKER_LOSS" ] && [ -n "$OMR_TRACKER_RECOVERY_LOSS" ] && [ "$OMR_TRACKER_LOSS" -ge "$OMR_TRACKER_RECOVERY_LOSS" ]; then
-							OMR_TRACKER_STATUS="ERROR"
-							OMR_TRACKER_STATUS_MSG="Packet loss is $OMR_TRACKER_LOSS this is more than recovery limit defined at $OMR_TRACKER_RECOVERY_LOSS"
-							server_ping=false
-						elif [ -n "$OMR_TRACKER_LATENCY" ] && [ -n "$OMR_TRACKER_RECOVERY_LATENCY" ] && [ "$OMR_TRACKER_LATENCY" -ge "$OMR_TRACKER_RECOVERY_LATENCY" ]; then
-							OMR_TRACKER_STATUS="ERROR"
-							OMR_TRACKER_STATUS_MSG="Latency is $OMR_TRACKER_LATENCY this is more than recovery limit defined at $OMR_TRACKER_RECOVERY_LATENCY"
-							server_ping=false
-						fi
-					fi
-				fi
 			fi
 			k=$((k+1))
 			[ "$server_ping" = false ] && sleep "${intervaltries}"
@@ -318,6 +295,9 @@ _probe_ip() {
 	serverip=""
 	_resolve_ip "$1"
 	[ -z "$serverip" ] && return
+	# the second pass of a round (see _check_servers) does not wait for the
+	# timeouts of a server that did not answer again
+	[ -n "${_probe_cache[$serverip]}" ] && { server_ping="${_probe_cache[$serverip]}"; return; }
 	if [ "$OMR_TRACKER_TYPE" = "api" ]; then
 		_check_server_intf "$serverip" "$port"
 	elif [ "$OMR_TRACKER_TYPE" = "apiping" ]; then
@@ -328,6 +308,93 @@ _probe_ip() {
 	elif [ "$OMR_TRACKER_TYPE" = "none" ]; then
 		server_ping=true
 	fi
+	_probe_cache[$serverip]="$server_ping"
+}
+
+_forget() {
+	unset "_srv_lat[$1]" "_srv_loss[$1]" "_srv_slow[$1]"
+}
+
+# omr-tracker.server.check_quality or closest: latency and loss of server
+# $1 at address $2, $ping_count pings averaged over the rounds, so that one
+# bad round moves nothing. Once per server and round. With check_quality,
+# the server is slow (_srv_slow) from the failure limits until it is under
+# the recovery ones.
+_measure() {
+	local name=$1 host=$2 intf ret loss latency
+	[ "$check_quality" = "1" ] || [ "$closest" = "1" ] || return 0
+	case " $measured " in
+		*" $name "*) return 0 ;;
+	esac
+	measured="$measured $name"
+	for intf in $mp_default_intfs; do
+		ret=$(ping -w "$timeout" -c "$ping_count" -q -I "$intf" "$host" 2>&1)
+		_parse_ping
+		[ -n "$latency" ] && break
+	done
+	# no answer to ping (a VPS that filters it): keep what is known
+	[ -z "$latency" ] && return 0
+	if [ -n "${_srv_lat[$name]}" ]; then
+		latency=$(( (_srv_lat[$name] * 3 + latency) / 4 ))
+		loss=$(( (_srv_loss[$name] * 3 + loss) / 4 ))
+	fi
+	_srv_lat[$name]="$latency"
+	_srv_loss[$name]="$loss"
+	[ "$check_quality" = "1" ] || return 0
+	if [ "${_srv_slow[$name]}" = "1" ]; then
+		[ "$latency" -lt "$recovery_latency" ] && [ "$loss" -lt "$recovery_loss" ] || return 0
+		_srv_slow[$name]=0
+		logger -t "OMR-Tracker-Server" "Server ${name} back under the recovery limits (${latency} ms, ${loss}% loss)"
+	elif [ "$latency" -ge "$failure_latency" ] || [ "$loss" -ge "$failure_loss" ]; then
+		_srv_slow[$name]=1
+		logger -t "OMR-Tracker-Server" "Server ${name} over the failure limits (${latency} ms, ${loss}% loss), another server is used if one answers"
+	fi
+}
+
+# Server $1 answers, but is left for another one that answers too: it is
+# over the quality limits, or another one is closer (see _pick_closest).
+# Without another one, the second pass of the round (failback_force) uses it.
+_held() {
+	[ "$failback_force" = "1" ] && return 1
+	[ "${_srv_slow[$1]}" = "1" ] && return 0
+	[ -n "$preferred" ] && [ "$preferred" != "$1" ]
+}
+
+_closest_candidate() {
+	local disabled
+	config_get disabled "$1" disabled
+	[ "$disabled" = "1" ] || [ -z "${_srv_lat[$1]}" ] || [ "${_srv_slow[$1]}" = "1" ] && return
+	candidates="$candidates $1"
+	[ -z "$best" ] || [ "${_srv_lat[$1]}" -lt "${_srv_lat[$best]}" ] && best="$1"
+}
+
+# omr-tracker.server.closest: the server with the lowest latency, masters
+# and backups alike, is preferred once it has been closest_gap ms under the
+# one in use for closest_duration seconds in a row, so that two close
+# servers do not take turns
+_pick_closest() {
+	local best="" candidates="" now
+	[ "$closest" = "1" ] || return
+	config_load openmptcprouter
+	config_foreach _closest_candidate server
+	case " $candidates " in
+		*" $preferred "*) ;;
+		*) preferred="" ;;
+	esac
+	if [ -z "$best" ] || [ -z "$in_use" ] || [ "$best" = "$in_use" ] || [ "$best" = "$preferred" ] || \
+	   [ -z "${_srv_lat[$in_use]}" ] || [ $((_srv_lat[$best] + closest_gap)) -gt "${_srv_lat[$in_use]}" ]; then
+		_closest_cand=""
+		return
+	fi
+	printf -v now '%(%s)T' -1
+	if [ "$_closest_cand" != "$best" ]; then
+		_closest_cand="$best"
+		_closest_since="$now"
+	elif [ $((now - _closest_since)) -ge "$closest_duration" ]; then
+		logger -t "OMR-Tracker-Server" "Server ${best} is closer than ${in_use} (${_srv_lat[$best]} ms against ${_srv_lat[$in_use]} ms), use it"
+		preferred="$best"
+		_closest_cand=""
+	fi
 }
 
 _do_check_ip() {
@@ -336,9 +403,13 @@ _do_check_ip() {
 	[ "$server_ping" = true ] && server_answered="1"
 	countips=$((countips+1))
 	server_held=false
+	if [ "$server_ping" = true ]; then
+		_measure "$name" "$serverip"
+		_held "$name" && { server_held=true; srv_held="1"; any_held="1"; }
+	fi
 	set_ip
-	# A master kept waiting by the failback setting answers, but is not
-	# the server in use: the backups are still checked
+	# A server kept waiting (failback setting, latency) answers, but is
+	# not the server in use: the other ones are still checked
 	[ "$server_ping" = true ] && [ "$server_held" = false ] && oneserverup="1"
 }
 
@@ -353,7 +424,8 @@ _set_reachable() {
 # The rounds check the backups only while no master answers. With
 # omr-tracker.server.backup_check_interval, the backups that a round did
 # not check are checked in the background, once per interface, to show on
-# the status page whether they would answer. Nothing is switched from here.
+# the status page whether they would answer, and, for check_quality and
+# closest, to measure them. Nothing is switched from here.
 _probe_backup() {
 	local name=$1 backup disabled ip port ipd answered=0
 	local OMR_VPS_SERVER="$name"
@@ -371,6 +443,28 @@ _probe_backup() {
 	done
 	[ "$(omr_state_get openmptcprouter."$name".reachable)" = "$answered" ] || \
 		omr_state_set openmptcprouter "$name" reachable "$answered"
+	[ "$check_quality" = "1" ] || [ "$closest" = "1" ] || return
+	if [ "$answered" = "1" ]; then
+		_measure "$name" "$serverip"
+	else
+		_forget "$name"
+	fi
+	# for the tracker, which reads it once this check is over (_bc_import)
+	printf '%s %s %s %s\n' "$name" "${_srv_lat[$name]:--}" "${_srv_loss[$name]:--}" "${_srv_slow[$name]:-0}" >> "$_bc_out"
+}
+
+# What the last background check measured
+_bc_import() {
+	local n lat loss slow
+	[ -f "$_bc_out" ] || return
+	while read -r n lat loss slow; do
+		_forget "$n"
+		[ "$lat" = "-" ] && continue
+		_srv_lat[$n]="$lat"
+		_srv_loss[$n]="$loss"
+		_srv_slow[$n]="$slow"
+	done < "$_bc_out"
+	rm -f "$_bc_out"
 }
 
 _get_backup_in_use() {
@@ -397,12 +491,6 @@ _failback_hold() {
 	config_load openmptcprouter
 	config_foreach _get_backup_in_use server
 	[ -z "$backup_in_use" ] && return 1
-	if [ "$(omr_state_get openmptcprouter.omr.failback_now)" = "1" ]; then
-		omr_state_del openmptcprouter omr failback_now
-		logger -t "OMR-Tracker-Server" "Failback to the master server requested"
-		failback_force="1"
-		return 1
-	fi
 	if [ "$failback" = "delayed" ]; then
 		printf -v now '%(%s)T' -1
 		[ -z "${_failback_since[$key]}" ] && _failback_since[$key]="$now"
@@ -417,6 +505,7 @@ _check_master() {
 	local countips=0
 	local changes="0"
 	local cfg_changes="0"
+	local srv_held="0"
 	# The API check connects to the resolved address: name the server
 	# section for omr_vps_curl, which otherwise only finds it (and its
 	# api_pin) when the address is spelled the same in the ip list, i.e.
@@ -436,6 +525,13 @@ _check_master() {
 			ss_libev_server=$(uci -q get shadowsocks-libev.sss${count}.server)
 			ss_rust_server=$(uci -q get shadowsocks-rust.sss${count}.server)
 			if [ "$server_ping" = true ]; then
+				# Left for another server (see _held): kept from the VPS
+				# sync like a master that the failback setting holds
+				if [ "$server_held" = true ]; then
+					failback_held="1"
+					count=$((count+1))
+					return
+				fi
 				if { [ -n "$(uci -q get shadowsocks-libev.sss${count})" ] && [ "$ss_libev_server" != "$ip" ]; } || \
 				   { [ -n "$(uci -q get shadowsocks-rust.sss${count})" ] && [ "$ss_rust_server" != "$ip" ]; } || \
 				   { [ -n "$(uci -q get openvpn.omr)" ] && [ -z "$(uci -q get openvpn.omr.remote | grep "$ip")" ]; }; then
@@ -529,7 +625,9 @@ _check_master() {
 		config_list_foreach "$1" ip _do_check_ip
 		_set_reachable "$name" "$server_answered"
 		checked_servers="$checked_servers $name"
-		[ "$oneserverup" = "0" ] && omr_state_set openmptcprouter ${name} current '0'
+		[ "$server_answered" = "1" ] || _forget "$name"
+		# a held server in use stays current until another one takes over
+		[ "$oneserverup" = "0" ] && [ "$srv_held" = "0" ] && omr_state_set openmptcprouter ${name} current '0'
 		# ip_down is the only persistent openmptcprouter option written here
 		# (current and the global state are in /var/state): commit it, not
 		# whatever other processes have pending in the shared /tmp/.uci
@@ -553,6 +651,7 @@ _check_backup() {
 	local countips=0
 	local changes="0"
 	local cfg_changes="0"
+	local srv_held="0"
 	# A backup server that answered earlier in this round is the one in use:
 	# checking the next ones would make each answering backup take the VPN
 	# and the proxy over in turn, every round
@@ -573,6 +672,12 @@ _check_backup() {
 			ss_libev_server=$(uci -q get shadowsocks-libev.sss${count}.server)
 			ss_rust_server=$(uci -q get shadowsocks-rust.sss${count}.server)
 			if [ "$server_ping" = true ]; then
+				# Left for another server (see _held)
+				if [ "$server_held" = true ]; then
+					count=$((count+1))
+					countips=$((countips+1))
+					return
+				fi
 				if { [ -n "$(uci -q get shadowsocks-libev.sss${count})" ] && [ "$ss_libev_server" != "$ip" ]; } || \
 				   { [ -n "$(uci -q get shadowsocks-rust.sss${count})" ] && [ "$ss_rust_server" != "$ip" ]; } || \
 				   { [ -n "$(uci -q get openvpn.omr)" ] && [ -z "$(uci -q get openvpn.omr.remote | grep "$ip")" ]; }; then
@@ -647,7 +752,9 @@ _check_backup() {
 		config_list_foreach "$1" ip _do_check_ip
 		_set_reachable "$name" "$server_answered"
 		checked_servers="$checked_servers $name"
-		[ "$oneserverup" = "0" ] && omr_state_set openmptcprouter ${name} current '0'
+		[ "$server_answered" = "1" ] || _forget "$name"
+		# a held server in use stays current until another one takes over
+		[ "$oneserverup" = "0" ] && [ "$srv_held" = "0" ] && omr_state_set openmptcprouter ${name} current '0'
 		# ip_down is the only persistent openmptcprouter option written here
 		# (current and the global state are in /var/state): commit it, not
 		# whatever other processes have pending in the shared /tmp/.uci
@@ -668,21 +775,38 @@ _check_servers() {
 	local name
 	failback_held="0"
 	failback_force="0"
+	any_held="0"
 	checked_servers=""
+	measured=""
+	_probe_cache=()
+	# "/etc/init.d/omr-tracker failback", only accepted during a hold
+	if [ "$_failback_state" = "1" ] && [ "$(omr_state_get openmptcprouter.omr.failback_now)" = "1" ]; then
+		omr_state_del openmptcprouter omr failback_now
+		logger -t "OMR-Tracker-Server" "Failback to the master server requested"
+		failback_force="1"
+		preferred=""
+	fi
+	_pick_closest
 	config_load openmptcprouter
 	config_foreach _check_master server
 	[ "$oneserverup" = "0" ] && {
 		config_load openmptcprouter
 		config_foreach _check_backup server
 	}
-	# A master kept waiting by the failback setting is taken back as soon
-	# as no backup answers anymore
-	[ "$oneserverup" = "0" ] && [ "$failback_held" = "1" ] && {
+	# A server kept waiting (failback setting, latency) is taken back as
+	# soon as no other one answers anymore: the masters, then the backups
+	[ "$oneserverup" = "0" ] && { [ "$failback_held" = "1" ] || [ "$any_held" = "1" ]; } && {
 		failback_held="0"
 		failback_force="1"
 		config_load openmptcprouter
 		config_foreach _check_master server
+		[ "$oneserverup" = "0" ] && {
+			config_load openmptcprouter
+			config_foreach _check_backup server
+		}
 	}
+	in_use=""
+	[ "$oneserverup" = "1" ] && in_use="$OMR_TRACKER_SERVER_NAME"
 	# openmptcprouter-vps leaves a master kept waiting alone: its config
 	# would move the VPNs back to it
 	if [ "$failback_held" != "$_failback_state" ]; then
@@ -703,6 +827,7 @@ _check_servers() {
 				*)
 					omr_state_del openmptcprouter "$name" reachable
 					unset "_srv_reachable[$name]"
+					_forget "$name"
 					;;
 			esac
 		done
@@ -715,6 +840,7 @@ _check_servers() {
 # the failover, must not wait for
 _check_backups_background() {
 	local now
+	[ -n "$_bc_pid" ] && ! kill -0 "$_bc_pid" 2>/dev/null && { _bc_import; _bc_pid=""; }
 	[ "$backup_check_interval" -gt 0 ] && [ "$oneserverup" = "1" ] || return
 	printf -v now '%(%s)T' -1
 	[ $((now - _bc_last)) -ge "$backup_check_interval" ] || return
@@ -724,10 +850,19 @@ _check_backups_background() {
 	_srv_reachable=()
 	(
 		retry=0
+		_probe_cache=()
+		measured=""
 		config_load openmptcprouter
 		config_foreach _probe_backup server
 	) &
 	_bc_pid=$!
+}
+
+# <variable> <default>: the default when the value is not a number
+_uint() {
+	case "${!1}" in
+		''|*[!0-9]*) printf -v "$1" '%s' "$2" ;;
+	esac
 }
 
 . /lib/functions.sh
@@ -742,24 +877,49 @@ waittest=${OMR_TRACKER_WAIT_TEST:-0}
 declare -A _srv_prev_up
 # omr-tracker.server.failback: immediate (default), delayed or manual
 failback=${OMR_TRACKER_FAILBACK:-immediate}
-failback_delay=${OMR_TRACKER_FAILBACK_DELAY:-300}
-case "$failback_delay" in
-	''|*[!0-9]*) failback_delay=300 ;;
-esac
+failback_delay=$OMR_TRACKER_FAILBACK_DELAY
+_uint failback_delay 300
 # Per master "server:ip": when it started to answer while a backup is in
 # use, and whether that was logged
 declare -A _failback_since _failback_logged
 # Last value written to openmptcprouter.omr.failback_hold
 _failback_state=""
 # omr-tracker.server.backup_check_interval, in seconds, 0 to disable
-backup_check_interval=${OMR_TRACKER_BACKUP_CHECK_INTERVAL:-60}
-case "$backup_check_interval" in
-	''|*[!0-9]*) backup_check_interval=60 ;;
-esac
+backup_check_interval=$OMR_TRACKER_BACKUP_CHECK_INTERVAL
+_uint backup_check_interval 60
 # Per server: last "reachable" written to the state
 declare -A _srv_reachable
 _bc_last=0
 _bc_pid=""
+_bc_out=/var/run/omr-tracker-server.latency
+# omr-tracker.server.check_quality: a server over the failure limits is left
+# for another one that answers, until it is under the recovery ones
+check_quality=${OMR_TRACKER_CHECK_QUALITY:-0}
+failure_latency=$OMR_TRACKER_FAILURE_LATENCY
+_uint failure_latency 1000
+failure_loss=$OMR_TRACKER_FAILURE_LOSS
+_uint failure_loss 40
+recovery_latency=$OMR_TRACKER_RECOVERY_LATENCY
+_uint recovery_latency 500
+recovery_loss=$OMR_TRACKER_RECOVERY_LOSS
+_uint recovery_loss 10
+# omr-tracker.server.closest, closest_gap (ms), closest_duration (s)
+closest=${OMR_TRACKER_CLOSEST:-0}
+closest_gap=$OMR_TRACKER_CLOSEST_GAP
+_uint closest_gap 20
+closest_duration=$OMR_TRACKER_CLOSEST_DURATION
+_uint closest_duration 300
+# pings per measure
+ping_count=3
+# Per server: average latency (ms) and loss (%), over the limits (1)
+declare -A _srv_lat _srv_loss _srv_slow
+# Per address: whether it answered in this round
+declare -A _probe_cache
+# The server closest wants, the candidate and since when, the one in use
+preferred=""
+_closest_cand=""
+_closest_since=0
+in_use=""
 # `multipath` is itself a shell script whose no-arg listing forks per network
 # device, so refresh the default-route interface list at most every 30s
 # instead of on every check. Worst case a hotplugged/removed WAN is seen up
