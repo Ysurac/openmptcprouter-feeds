@@ -7,6 +7,7 @@
 # Reads the wizard settings from the 'keepalived.ha' UCI section:
 #   option enabled       '1'
 #   option vip           '192.168.100.1'      (or CIDR; default prefix /24)
+#   option vip2          '192.168.100.254'    (optional: active/active)
 #   option interface     'lan'    (logical iface resolved per-router, or a device)
 #   option vrid          '51'
 #   option advert_int    '1'
@@ -237,11 +238,40 @@ kaha_cron_install() {
 	[ "$KAHA_NO_SERVICES" = "1" ] || /etc/init.d/cron restart >/dev/null 2>&1
 }
 
+# Uses kaha_apply's locals (ifdev, adv, my_ip, track*)
+kaha_instance() { # <section> <name> <vip section> <vrid> <rank>
+	local prio=$((245 - $5 * 10))
+	[ "$prio" -lt 11 ] && prio=11
+
+	kaha_uci set "keepalived.$1=vrrp_instance"
+	kaha_uci set "keepalived.$1.name=$2"
+	kaha_uci set "keepalived.$1.interface=$ifdev"
+	# all nodes start BACKUP; preemption stays enabled so the healthiest
+	# node always ends up holding the VIP (priorities encode health via
+	# the track scripts) - with nopreempt a demoted backup would keep the
+	# VIP after the master recovers
+	kaha_uci set "keepalived.$1.state=BACKUP"
+	kaha_uci set "keepalived.$1.priority=$prio"
+	kaha_uci set "keepalived.$1.virtual_router_id=$4"
+	kaha_uci set "keepalived.$1.advert_int=$adv"
+	kaha_uci set "keepalived.$1.accept=1"
+	kaha_uci set "keepalived.$1.unicast_src_ip=$my_ip"
+	kaha_uci add_list "keepalived.$1.virtual_ipaddress=$3"
+	[ "$track" != "0" ] &&
+		kaha_uci add_list "keepalived.$1.track_script=omr_ha_check"
+	[ "$trackp" != "0" ] &&
+		kaha_uci add_list "keepalived.$1.track_script=omr_ha_check_proxy"
+	[ "$trackw" != "0" ] &&
+		kaha_uci add_list "keepalived.$1.track_script=omr_ha_check_wans"
+	return 0
+}
+
 # kaha_apply [my_ip] [primary pubkey]
 # Regenerates the whole HA configuration for this node.
 kaha_apply() {
 	local my_ip="$1" pubkey="$2"
 	local enabled vip vip_ip vip_pfx iface ifdev vrid adv track trackp trackw dhcp routers
+	local vip2 vip2_ip vip2_pfx inst
 	local n idx i j r prio sname
 
 	# absorb LuCI-staged edits of keepalived config before reading it
@@ -264,6 +294,7 @@ kaha_apply() {
 	fi
 
 	vip=$(kaha_get keepalived.ha.vip '')
+	vip2=$(kaha_get keepalived.ha.vip2 '')
 	iface=$(kaha_get keepalived.ha.interface lan)
 	vrid=$(kaha_get keepalived.ha.vrid 51)
 	adv=$(kaha_get keepalived.ha.advert_int 1)
@@ -281,6 +312,15 @@ kaha_apply() {
 	vip_ip=${vip%%/*}
 	vip_pfx=${vip#*/}
 	[ "$vip_pfx" = "$vip" ] && vip_pfx=24
+	if [ -n "$vip2" ]; then
+		vip2_ip=${vip2%%/*}
+		vip2_pfx=${vip2#*/}
+		[ "$vip2_pfx" = "$vip2" ] && vip2_pfx=24
+		[ "$vip2_ip" != "$vip_ip" ] || {
+			KAHA_ERROR="the second virtual IP must differ from the first one"
+			return 1
+		}
+	fi
 
 	n=0
 	for r in $routers; do n=$((n + 1)); done
@@ -289,7 +329,7 @@ kaha_apply() {
 		return 1
 	}
 	case " $routers " in
-		*" $vip_ip "*)
+		*" $vip_ip "* | *" ${vip2_ip:-none} "*)
 			KAHA_ERROR="the virtual IP must not be one of the router IPs"
 			return 1
 			;;
@@ -302,6 +342,11 @@ kaha_apply() {
 	esac
 	if [ "$vrid" -lt 1 ] || [ "$vrid" -gt 255 ]; then
 		KAHA_ERROR="virtual router id must be between 1 and 255"
+		return 1
+	fi
+	# the second VIP takes the next id
+	if [ -n "$vip2" ] && [ "$vrid" -ge 255 ]; then
+		KAHA_ERROR="virtual router id must be below 255 with a second virtual IP"
 		return 1
 	fi
 
@@ -373,29 +418,19 @@ kaha_apply() {
 		kaha_uci set keepalived.omr_ha_check_wans.fall='2'
 	fi
 
-	prio=$((245 - idx * 10))
-	[ "$prio" -lt 11 ] && prio=11
-
-	kaha_uci set keepalived.omr_ha_vi=vrrp_instance
-	kaha_uci set keepalived.omr_ha_vi.name='OMR_HA'
-	kaha_uci set keepalived.omr_ha_vi.interface="$ifdev"
-	# all nodes start BACKUP; preemption stays enabled so the healthiest
-	# node always ends up holding the VIP (priorities encode health via
-	# the track scripts) - with nopreempt a demoted backup would keep the
-	# VIP after the master recovers
-	kaha_uci set keepalived.omr_ha_vi.state='BACKUP'
-	kaha_uci set keepalived.omr_ha_vi.priority="$prio"
-	kaha_uci set keepalived.omr_ha_vi.virtual_router_id="$vrid"
-	kaha_uci set keepalived.omr_ha_vi.advert_int="$adv"
-	kaha_uci set keepalived.omr_ha_vi.accept='1'
-	kaha_uci set keepalived.omr_ha_vi.unicast_src_ip="$my_ip"
-	kaha_uci add_list keepalived.omr_ha_vi.virtual_ipaddress='omr_ha_vip'
-	[ "$track" != "0" ] &&
-		kaha_uci add_list keepalived.omr_ha_vi.track_script='omr_ha_check'
-	[ "$trackp" != "0" ] &&
-		kaha_uci add_list keepalived.omr_ha_vi.track_script='omr_ha_check_proxy'
-	[ "$trackw" != "0" ] &&
-		kaha_uci add_list keepalived.omr_ha_vi.track_script='omr_ha_check_wans'
+	kaha_instance omr_ha_vi OMR_HA omr_ha_vip "$vrid" "$idx"
+	if [ -n "$vip2" ]; then
+		kaha_uci set keepalived.omr_ha_vip2=ipaddress
+		kaha_uci set keepalived.omr_ha_vip2.name='omr_ha_vip2'
+		kaha_uci set keepalived.omr_ha_vip2.address="$vip2_ip/$vip2_pfx"
+		kaha_uci set keepalived.omr_ha_vip2.device="$ifdev"
+		# active/active: the preference order is reversed, so with two
+		# routers each one is master of one VIP and backup of the other
+		kaha_instance omr_ha_vi2 OMR_HA2 omr_ha_vip2 "$((vrid + 1))" "$((n - 1 - idx))"
+		# only the address moves: this node is MASTER of one instance and
+		# BACKUP of the other, the services follow OMR_HA alone
+		kaha_uci set keepalived.omr_ha_vi2.services='0'
+	fi
 
 	# peer sections are named by position in the router list so that
 	# omr_ha_peer_0 is the preferred master on every node
@@ -424,7 +459,10 @@ kaha_apply() {
 			else
 				kaha_uci set "keepalived.$sname.sync=0"
 			fi
-			kaha_uci add_list "keepalived.omr_ha_vi.unicast_peer=$sname"
+			for inst in omr_ha_vi omr_ha_vi2; do
+				[ -n "$(kaha_uci -q get "keepalived.$inst")" ] &&
+					kaha_uci add_list "keepalived.$inst.unicast_peer=$sname"
+			done
 		fi
 		j=$((j + 1))
 	done
@@ -451,10 +489,11 @@ kaha_apply() {
 
 kaha_status() {
 	kaha_jshn
-	local routers my_ip first role vip r j st tm
+	local routers my_ip first role vip vip2 r j st tm
 
 	routers=$(kaha_routers)
 	vip=$(kaha_get keepalived.ha.vip '')
+	vip2=$(kaha_get keepalived.ha.vip2 '')
 	my_ip=$(kaha_detect_my_ip)
 	first=$(kaha_first_router)
 	role='unknown'
@@ -468,6 +507,7 @@ kaha_status() {
 	json_add_string role "$role"
 	json_add_string my_ip "${my_ip:-}"
 	json_add_string vip "$vip"
+	json_add_string vip2 "$vip2"
 	json_add_boolean running "$(pidof keepalived >/dev/null 2>&1 && echo 1 || echo 0)"
 	json_add_boolean key_present "$([ -f "$(kaha_keyfile)" ] && echo 1 || echo 0)"
 	json_add_boolean cron_installed "$(kaha_cron_installed && echo 1 || echo 0)"
@@ -653,7 +693,7 @@ kaha_check_peer() { # <ip> <user> <pass>  -> echoes remote status json
 kaha_push_peer() { # <ip> <user> <pass>
 	kaha_jshn
 	local ip="$1" user="${2:-root}" pass="$3"
-	local routers args resp r found first pubkey enabled
+	local routers args resp r found first pubkey enabled vip2
 
 	routers=$(kaha_routers)
 	found=0
@@ -704,6 +744,8 @@ kaha_push_peer() { # <ip> <user> <pass>
 	json_init
 	json_add_string enabled "$enabled"
 	json_add_string vip "$(kaha_get keepalived.ha.vip '')"
+	vip2=$(kaha_get keepalived.ha.vip2 '')
+	json_add_string vip2 "$vip2"
 	json_add_string interface "$(kaha_get keepalived.ha.interface lan)"
 	json_add_string vrid "$(kaha_get keepalived.ha.vrid 51)"
 	json_add_string advert_int "$(kaha_get keepalived.ha.advert_int 1)"
@@ -725,6 +767,12 @@ kaha_push_peer() { # <ip> <user> <pass>
 		KAHA_ERROR="peer $ip runs an older luci-app-keepalived-ha that can't be disabled remotely and has enabled HA: update it and deploy again, or disable HA on it"
 		return 1
 	fi
+	# an older peer ignores vip2 and would never take the second VIP over
+	if [ "$enabled" = "1" ] && [ -n "$vip2" ] &&
+		[ "$(echo "$resp" | jsonfilter -q -e '@.result[1].vip2')" != "$vip2" ]; then
+		KAHA_ERROR="peer $ip runs an older luci-app-keepalived-ha without active/active support: update it and deploy again"
+		return 1
+	fi
 	return 0
 }
 
@@ -732,13 +780,14 @@ kaha_push_peer() { # <ip> <user> <pass>
 # node into keepalived.ha on this node (called by the rpcd setup_remote method)
 # Only enabled '0' disables: a sender without the field predates it and
 # always meant to enable.
-kaha_setup_remote_settings() { # <vip> <iface> <vrid> <adv> <track> <dhcp> <routers> <pubkey> <track_proxy> <track_wans> [enabled]
+kaha_setup_remote_settings() { # <vip> <iface> <vrid> <adv> <track> <dhcp> <routers> <pubkey> <track_proxy> <track_wans> [enabled] [vip2]
 	local r enabled='1'
 	[ "${11:-}" = "0" ] && enabled='0'
 	kaha_uci -q delete keepalived.ha
 	kaha_uci set keepalived.ha=ha
 	kaha_uci set keepalived.ha.enabled="$enabled"
 	kaha_uci set keepalived.ha.vip="$1"
+	[ -n "${12:-}" ] && kaha_uci set keepalived.ha.vip2="${12}"
 	kaha_uci set keepalived.ha.interface="${2:-lan}"
 	kaha_uci set keepalived.ha.vrid="${3:-51}"
 	kaha_uci set keepalived.ha.advert_int="${4:-1}"

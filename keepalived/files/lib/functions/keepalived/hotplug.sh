@@ -266,7 +266,25 @@ call_cb() {
 	fi
 }
 
+# An instance with option services '0' only moves its addresses. With two
+# instances in active/active a node is MASTER of one and BACKUP of the
+# other: both would start and stop the same services in turn.
+_instance_drives_services() {
+	local s
+
+	[ "$TYPE" = "INSTANCE" ] || return 0
+	s=$(uci -q show keepalived | sed -n "s/^keepalived\.\([^.=]*\)\.name='$NAME'$/\1/p" | head -n1)
+	[ -n "$s" ] || return 0
+	[ "$(uci -q get "keepalived.$s.services")" != "0" ]
+}
+
 keepalived_hotplug() {
+	case $ACTION in
+		NOTIFY_MASTER | NOTIFY_BACKUP | NOTIFY_FAULT)
+			_instance_drives_services || return 0
+			;;
+	esac
+
 	[ -z "$(get_master_cb)" ] && set_master_cb _notify_master
 	[ -z "$(get_backup_cb)" ] && set_backup_cb _notify_backup
 	[ -z "$(get_fault_cb)" ] && set_fault_cb _notify_fault

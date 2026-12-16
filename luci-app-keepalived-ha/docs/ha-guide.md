@@ -6,6 +6,10 @@ that always lives on whichever router is currently healthy, and if that
 router dies, loses its aggregation tunnel, or loses its proxy, another one
 picks the address up within a few seconds.
 
+With a second virtual IP the routers can also run **active/active**: each
+one holds one of the two addresses, and an upstream router spreads the
+traffic over both (see [Active/active](#activeactive)).
+
 It is a one-page front end. You enter the LAN IP of every router, the
 shared virtual IP, and the LuCI credentials of the other routers; the page
 then generates the whole VRRP setup — keepalived instance, tracking
@@ -46,8 +50,10 @@ The top section is read-only and refreshes every 5 seconds.
 | **Role of this router** | `primary (preferred master)` when this router's LAN IP is the **first** entry of the router list, `backup` when it is any later entry. `unknown` means none of the listed IPs is actually assigned to this device — usually a typo in the list. |
 | **This router IP** | Which entry of the router list matched a local address. |
 | **Virtual IP** | The shared address, as configured. |
+| **Second virtual IP** | Only shown in active/active: the second shared address. |
 | **keepalived running** | Whether a `keepalived` process is alive. |
 | **VRRP state** | Live state of the `OMR_HA` instance, read from keepalived itself: `MASTER` (this router currently holds the virtual IP), `BACKUP` (standing by), `FAULT`, `INIT`, `STOP`. `n/a` means keepalived isn't answering yet. |
+| **VRRP state (second virtual IP)** | Only shown in active/active: the same for the `OMR_HA2` instance. |
 | **Sync cron entry** | Whether the once-a-minute `rsync.sh` line that drives the config sync is installed in the root crontab. |
 | **Peer *ip* sync** | Result and timestamp of the last config-sync round with that peer — `Successful`, `Up to Date`, or a failure such as `SSH Connection Failed` (shown above: the peer was switched off). `NA` means no round has run yet. |
 | **Sync public key** | The SSH public key this router uses for the config sync. It is generated automatically and pushed to the backups by the deploy; it only appears once a key exists. |
@@ -65,9 +71,10 @@ freshly filled-in, not-yet-deployed page looks like:
 |---|---|
 | **Enable HA** | On by default. Unticking it and deploying **removes** the generated keepalived sections and the DHCP options again (see [Turning HA off](#turning-ha-off)). |
 | **Virtual IP** | The shared LAN address the clients use as gateway and DNS. Must not be any router's own address. A prefix may be appended (`192.168.100.254/24`); without one, `/24` is assumed. |
+| **Second virtual IP** | Optional. Set it for [active/active](#activeactive): a second free LAN address, held by the **last** router of the list. Leave it empty for the usual active/passive pair. Not advertised by DHCP. |
 | **Router IPs** | The real LAN IP of every router, **in order of preference**. The first entry is the preferred master and the source of the configuration sync. This router's own LAN IP must be in the list. At least two entries are required. |
 | **LAN interface** | The interface that carries the VRRP traffic and the virtual IP. A logical name such as `lan` is resolved to the underlying device separately on each router, which is what you want for a mixed-hardware pair (on the test router above, `lan` resolved to `eth0`). A device name such as `br-lan` or `eth0` is used as-is on every router. Default: `lan`. |
-| **Virtual router ID** | The VRRP group number, 1-255. Must be identical on all routers of the pair and must not collide with another VRRP group on the same LAN. Default: `51`. |
+| **Virtual router ID** | The VRRP group number, 1-255. Must be identical on all routers of the pair and must not collide with another VRRP group on the same LAN. A second virtual IP uses the next ID, so with one the ID must be below 255 and ID + 1 must be free too. Default: `51`. |
 | **Advertisement interval (s)** | How often the master announces itself. A failover takes roughly three times this value. Default: `1`, so about 3 seconds. |
 | **Track VPN health** | Demote this router while its `omrvpn` aggregation tunnel is down or no longer carries the default route, so a healthy backup takes over even though the master is still powered and reachable. On by default. |
 | **Track proxy health** | Demote this router while its proxy (Shadowsocks, Shadowsocks-Rust, V2Ray or Xray) is not running, or is reported down by omr-tracker. On by default. |
@@ -123,6 +130,11 @@ tabs of the keepalived app.
   router always ends up holding the virtual IP — with `nopreempt` a
   demoted backup would keep it even after the master recovered.
 - **The virtual IP** as an `ipaddress` section attached to that instance.
+- **With a second virtual IP, a second instance `OMR_HA2`** with the
+  address `omr_ha_vip2`, virtual router ID + 1, the same peers and tracking
+  scripts, and the priorities in **reverse** list order: 245 for the last
+  entry, 235 for the one before it, and so on. It carries `services '0'`,
+  so its state changes move the address only (see below).
 - **keepalived itself enabled** (`keepalived.globals.enabled`), with a
   15-second VRRP startup delay if none was set, so a rebooting router
   doesn't claim the virtual IP before its links are up.
@@ -178,6 +190,44 @@ The state file is written by the `240-omr-ha-state` hotplug script so that
 other OpenMPTCProuter services can behave correctly on a backup — dnsmasq
 is intentionally stopped there and must not be revived by a watchdog.
 
+## Active/active
+
+By default the pair is active/passive: one router carries all the traffic
+and the other waits. With a **second virtual IP** both routers work at
+once.
+
+- The first router of the list is preferred for the first virtual IP, the
+  last router for the second one. With two routers, each is master of one
+  address and backup of the other.
+- Point an upstream router (a core router, a firewall) at **both**
+  virtual IPs with an ECMP route. Each router then carries about half of
+  the flows, over its own WANs and its own VPS.
+- When a router fails, or a tracking script demotes it, its address moves
+  to the other one, which then carries everything with its own links
+  alone. The capacity drops, the service does not stop.
+- When it recovers, preemption gives its address back.
+
+Plain static ECMP is enough: a virtual IP never disappears, the surviving
+router holds both. Balancing over the routers' **own** addresses instead
+would need BFD or a health check on the upstream router to drop the
+failed next hop, otherwise half of the flows go nowhere.
+
+What stays on the first virtual IP only:
+
+- **DHCP and DNS.** Option 3 and 6 still point at the first virtual IP,
+  and dnsmasq runs on the router that holds it. LAN clients that get their
+  gateway by DHCP therefore all use the first router; active/active is
+  for traffic routed to the virtual IPs by another router.
+- **dnsmasq and dropbear switching.** keepalived's hotplug scripts start
+  and stop them on `OMR_HA` state changes only. `OMR_HA2` has
+  `services '0'`, which the hotplug skips: without it a router that is
+  master of one address and backup of the other would stop dnsmasq on
+  every backup event.
+
+Every router must run a version of the app that knows the second virtual
+IP. An older peer would ignore it and never take the address over: the
+deploy reports it as an error instead.
+
 ## What is synchronized between the routers
 
 The preferred master pushes a fixed set of files to the backups once a
@@ -196,9 +246,10 @@ own VPS.
 | `/etc/passwd`, `/etc/shadow`, `/etc/group` | accounts and passwords |
 | `/etc/hosts`, `/etc/inittab`, `/etc/profile`, `/etc/rc.local`, `/etc/shinit`, `/etc/sysctl.conf` | assorted system files |
 
-dnsmasq itself only runs on the current master: the keepalived hotplug
-restarts it when a router becomes master and stops it when it becomes
-backup, so the two routers never answer DHCP at the same time.
+dnsmasq itself only runs on the current master of `OMR_HA`: the
+keepalived hotplug restarts it when a router becomes master and stops it
+when it becomes backup, so the two routers never answer DHCP at the same
+time.
 
 ## Turning HA off
 
@@ -208,10 +259,13 @@ Untick **Enable HA** and press **Save & Deploy HA** again. The generated
 *Advertise VIP via DHCP* was on, and keepalived is restarted without the
 instance.
 
-Do this on **each** router in turn. Unlike the settings above, the disable
-is not propagated: a deploy always configures the peers as enabled, so
-disabling on the master alone would switch its own HA off and leave the
-backups running.
+The peers receive the switch like the other settings, so HA is turned off
+on every router of the list that the deploy reaches. A peer running an
+older version of the app can't be disabled remotely: the deploy reports
+it, update it or turn HA off on it directly.
+
+To go back from active/active to active/passive, empty **Second virtual
+IP** and deploy: the `OMR_HA2` instance is removed from every router.
 
 ## Doing it from the command line
 
@@ -235,6 +289,8 @@ can also set the options with `uci` and then apply.
 - **Inbound port forwards on the VPS** target one user's tunnel and need
   a VPS-side failover mechanism of their own. This package only handles
   the LAN side.
+- **In active/active, DHCP clients use the first virtual IP only.** The
+  second address only helps for traffic another router sends to it.
 - **The routers must share a LAN segment** — VRRP advertisements and the
   virtual IP are layer-2 local.
 
@@ -245,6 +301,9 @@ can also set the options with `uci` and then apply.
 | `none of the router IPs is assigned to this device` | No entry in the router list matches a local address. Check for a typo, or that you are editing the right router. |
 | `at least two router IPs are required` | HA needs at least a pair. |
 | `the virtual IP must not be one of the router IPs` | The virtual IP has to be a free address. |
+| `the second virtual IP must differ from the first one` | Both virtual IP fields hold the same address. |
+| `virtual router id must be below 255 with a second virtual IP` | The second instance uses the virtual router ID + 1. Pick a lower ID. |
+| `peer <ip> runs an older luci-app-keepalived-ha without active/active support` | Update the app on that router, then deploy again. |
 | `cannot resolve LAN device '<name>'` | The LAN interface field names neither an existing device nor a logical interface. Use `lan`, or a real device such as `br-lan`. |
 | `cannot reach the LuCI RPC endpoint on <ip>` | The peer is off, unreachable, or its web interface isn't answering — the case shown in the screenshot above. |
 | `authentication failed on <ip>` | Wrong LuCI username or password for that peer. |

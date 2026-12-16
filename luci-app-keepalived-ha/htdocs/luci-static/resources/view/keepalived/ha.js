@@ -77,13 +77,13 @@ const VRRP_STATES = {
 	98: 'DELETED'
 };
 
-function vrrpState(dump) {
+function vrrpState(dump, iname) {
 	const list = (dump && Array.isArray(dump.status)) ? dump.status : [];
 
 	for (const entry of list) {
 		const data = entry ? entry.data : null;
 
-		if (data && data.iname === 'OMR_HA')
+		if (data && data.iname === iname)
 			return VRRP_STATES[data.state] || String(data.state);
 	}
 
@@ -111,7 +111,7 @@ return view.extend({
 	},
 
 	renderStatus(st, dump) {
-		const state = vrrpState(dump);
+		const state = vrrpState(dump, 'OMR_HA');
 		const rows = [
 			statusRow(_('Configured'), st.configured ? _('yes') : _('no')),
 			statusRow(_('Role of this router'),
@@ -124,6 +124,12 @@ return view.extend({
 			statusRow(_('VRRP state'), state || _('n/a')),
 			statusRow(_('Sync cron entry'), st.cron_installed ? _('installed') : _('not installed'))
 		];
+
+		if (st.vip2) {
+			rows.splice(4, 0, statusRow(_('Second virtual IP'), st.vip2));
+			rows.splice(7, 0, statusRow(_('VRRP state (second virtual IP)'),
+				vrrpState(dump, 'OMR_HA2') || _('n/a')));
+		}
 
 		for (const peer of (Array.isArray(st.peers) ? st.peers : [])) {
 			let syncInfo = peer.last_sync_status || 'NA';
@@ -301,6 +307,11 @@ return view.extend({
 		o.rmempty = false;
 		o.placeholder = '192.168.100.1';
 
+		o = s.option(form.Value, 'vip2', _('Second virtual IP'),
+			_('Optional, for active/active: a second shared address, held by the last router of the list and taken over by the others when it fails. Point an upstream router\'s ECMP route at both virtual IPs to use every router at once. It uses the next virtual router ID and is not advertised by DHCP; DHCP and DNS stay on the router holding the first virtual IP.'));
+		o.datatype = 'ip4addr';
+		o.placeholder = '192.168.100.254';
+
 		o = s.option(form.DynamicList, 'router', _('Router IPs'),
 			_('Real LAN IP of every router, in order of preference: the first entry is the preferred master and the source of configuration sync. This router\'s LAN IP must be in the list.'));
 		o.datatype = 'ip4addr("nomask")';
@@ -311,7 +322,7 @@ return view.extend({
 		o.placeholder = 'lan';
 
 		o = s.option(form.Value, 'vrid', _('Virtual router ID'),
-			_('Must be identical on all routers and unique on the LAN.'));
+			_('Must be identical on all routers and unique on the LAN. A second virtual IP uses this ID + 1.'));
 		o.datatype = 'range(1,255)';
 		o.placeholder = '51';
 
