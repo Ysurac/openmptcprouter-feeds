@@ -57,7 +57,9 @@ _validate_section() {
 		'country:string'  \
 		'latency_ip:host' \
 		'latency_ip6:host' \
-		'monitor_only:bool'
+		'monitor_only:bool' \
+		'standby:bool' \
+		'standby_delay:uinteger'
 
 	[ -z "$timeout"  ] && timeout=$tmp_timeout
 	[ -z "$count"  ] && count=$tmp_count
@@ -199,7 +201,7 @@ _launch_tracker() {
 	# Every option _validate_section reads: one left global leaked from an
 	# interface into the next ones (check_quality, country...) and into the
 	# proxy trackers
-	local hosts hosts6 timeout count tries tries_up interval interval_tries post_interval post_interval_down options type enabled wait_test ipv6 proto server_http_test server_test check_quality country size max_ttl failure_loss failure_interval failure_latency recovery_loss recovery_latency failure_congestion recovery_congestion family reliability latency_ip latency_ip6 monitor_only quality_action
+	local hosts hosts6 timeout count tries tries_up interval interval_tries post_interval post_interval_down options type enabled wait_test ipv6 proto server_http_test server_test check_quality country size max_ttl failure_loss failure_interval failure_latency recovery_loss recovery_latency failure_congestion recovery_congestion family reliability latency_ip latency_ip6 monitor_only quality_action standby standby_delay
 	_validate_section "defaults" "defaults"
 	_validate_section "interface" "$1"
 	[ -z "$country" ] && country="world"
@@ -224,7 +226,8 @@ _launch_tracker() {
 	#[ -z "$ifname" ] || [ -z "$multipath" ] || [ "$multipath" = "off" ] && [ "$1" != "glorytun" ] && [ "$1" != "omrvpn" ] && [ "$( uci -q get openmptcprouter.$1.multipathvpn)" != "1" ] && return
 	([ -z "$multipath" ] || [ "$multipath" = "off" ]) && [ "$1" != "glorytun" ] && [ "$1" != "omrvpn" ] && [ "$( uci -q get openmptcprouter.$1.multipathvpn)" != "1" ] && { _untracked "$1" "$ifname"; return; }
 	[ "$1" = "omrvpn" ] && [ "$(uci -q get openmptcprouter.settings.vpn)" = "none" ] && { _untracked "$1" "$ifname"; return; }
-	[ "${ifenabled}" = "0" ] && { _untracked "$1" "$ifname"; return; }
+	# A link in standby is kept down at boot (auto 0) and brought up by its tracker
+	[ "${ifenabled}" = "0" ] && [ "$standby" != "1" ] && { _untracked "$1" "$ifname"; return; }
 	[ "${enabled}" = "0" ] && { _untracked "$1" "$ifname"; return; }
 	[ "${disabled}" = "1" ] && { _untracked "$1" "$ifname"; return; }
 	[ -z "${hosts}" ] && [ -z "${latency_ip}" ] && [ "$type" != "none" ] && { _untracked "$1" "$ifname"; return; }
@@ -302,6 +305,8 @@ _launch_tracker() {
 	procd_append_param env "OMR_TRACKER_SERVER_HTTP_TEST=$server_http_test"
 	procd_append_param env "OMR_TRACKER_SERVER_TEST=$server_test"
 	procd_append_param env "OMR_TRACKER_MONITOR_ONLY=${monitor_only:-0}"
+	procd_append_param env "OMR_TRACKER_STANDBY=$standby"
+	procd_append_param env "OMR_TRACKER_STANDBY_DELAY=$standby_delay"
 	procd_set_param limits nofile="51200 51200"
 	procd_set_param respawn 0 10 0
 	# A tracker stopped while it runs a post-tracking hook exits once the

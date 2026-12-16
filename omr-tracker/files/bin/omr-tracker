@@ -49,6 +49,7 @@ export OMR_TRACKER_GATEWAY_IS_REMOTE
 export OMR_TRACKER_RECOVERING
 export OMR_TRACKER_DEGRADED
 export OMR_TRACKER_DECISION
+export OMR_TRACKER_STANDBY_OFF
 
 #dscp=56   # set DSCP CS7 (56) in outgoing packets
 
@@ -622,11 +623,74 @@ _was_down_at_start() {
 }
 _started_down=""
 _was_down_at_start && _started_down=1
+
+# Standby (standby option): the link of the lowest level, a GEO satellite
+# behind a MEO one for instance, is kept down while a WAN of a level above
+# is up. It is brought up once none of them is, and down again once one of
+# them has been up for standby_delay seconds. The levels above are the other
+# WANs in MPTCP: omrvpn would be up through the standby link itself.
+# OMR_TRACKER_STANDBY_OFF tells the hooks the link is down on purpose.
+OMR_TRACKER_STANDBY_OFF=""
+_standby_uppers=""
+_standby_up_since=""
+_standby_add_upper() {
+	local _mp
+	[ "$1" = "$OMR_TRACKER_INTERFACE" ] && return
+	config_get _mp "$1" multipath
+	case "$_mp" in on|master|backup|handover) ;; *) return ;; esac
+	[ "$(uci -q get "omr-tracker.$1.standby")" = "1" ] && return
+	_standby_uppers="$_standby_uppers $1"
+}
+_standby_upper_up() {
+	local _i _st
+	_st=$(uci -q -P /var/state show openmptcprouter 2>/dev/null)
+	for _i in $_standby_uppers; do
+		[[ "$_st" == *"openmptcprouter.$_i.state='up'"* ]] && return 0
+	done
+	return 1
+}
+# _standby: 0 while the link stays in standby, the cycle is then skipped
+_standby() {
+	local _now _uptime
+	printf -v _now '%(%s)T' -1
+	if _standby_upper_up; then
+		[ -z "$_standby_up_since" ] && _standby_up_since=$_now
+	else
+		_standby_up_since=""
+	fi
+	if [ -n "$OMR_TRACKER_STANDBY_OFF" ]; then
+		# At boot the WANs above are not up yet either: they get the delay
+		read -r _uptime _ < /proc/uptime
+		if [ -z "$_standby_up_since" ] && [ "${_uptime%%.*}" -ge "$OMR_TRACKER_STANDBY_DELAY" ]; then
+			logger -t "omr-tracker" "$OMR_TRACKER_INTERFACE: no WAN of a level above is up, out of standby"
+			OMR_TRACKER_STANDBY_OFF=""
+			ifup "$OMR_TRACKER_INTERFACE" >/dev/null 2>&1
+			return 1
+		fi
+		# Tracked until the down transition ran, for the routes and the state
+		[ "$OMR_TRACKER_PREV_STATUS" = "ERROR" ]
+		return
+	fi
+	if [ -n "$_standby_up_since" ] && [ $((_now - _standby_up_since)) -ge "$OMR_TRACKER_STANDBY_DELAY" ]; then
+		logger -t "omr-tracker" "$OMR_TRACKER_INTERFACE: a WAN of a level above is up since ${OMR_TRACKER_STANDBY_DELAY}s, back in standby"
+		OMR_TRACKER_STANDBY_OFF=1
+		ifdown "$OMR_TRACKER_INTERFACE" >/dev/null 2>&1
+	fi
+	return 1
+}
+if [ "$OMR_TRACKER_STANDBY" = "1" ]; then
+	OMR_TRACKER_STANDBY_DELAY="${OMR_TRACKER_STANDBY_DELAY:-300}"
+	config_load network
+	config_foreach _standby_add_upper interface
+	[ "$(ubus call network.interface."$OMR_TRACKER_INTERFACE" status 2>/dev/null | jsonfilter -q -e '@.up')" = "true" ] || OMR_TRACKER_STANDBY_OFF=1
+fi
+
 # The modem may still be initializing: wait for netifd to report the
 # interface up instead of sleeping blindly, with the configured delay
 # (default 120s) as the cap. Tracking — and with it MPTCP endpoint setup —
-# then starts as soon as the connection is established.
-[ "$OMR_TRACKER_INTERFACE_PROTO" = "modemmanager" ] && {
+# then starts as soon as the connection is established. Not for a link in
+# standby, which stays down.
+[ "$OMR_TRACKER_INTERFACE_PROTO" = "modemmanager" ] && [ -z "$OMR_TRACKER_STANDBY_OFF" ] && {
 	_mm_delay=$(uci -q get network.${OMR_TRACKER_INTERFACE}.delay || echo '120')
 	while [ "$_mm_delay" -gt 0 ]; do
 		[ "$(ubus call network.interface."$OMR_TRACKER_INTERFACE" status 2>/dev/null | jsonfilter -q -e '@.up')" = "true" ] && break
@@ -760,6 +824,10 @@ while true; do
 		_custom6_active=0
 	fi
 	if [ "$(uci -q get network.${OMR_TRACKER_INTERFACE}.disabled)" = "1" ]; then
+		sleep "${OMR_TRACKER_INTERVAL:-2}"
+		continue
+	fi
+	if [ "$OMR_TRACKER_STANDBY" = "1" ] && _standby; then
 		sleep "${OMR_TRACKER_INTERVAL:-2}"
 		continue
 	fi
@@ -1278,6 +1346,7 @@ while true; do
 			OMR_TRACKER_DECISION="ERROR"
 		fi
 	fi
+	[ -n "$OMR_TRACKER_STANDBY_OFF" ] && [ "$OMR_TRACKER_STATUS" = "ERROR" ] && OMR_TRACKER_STATUS_MSG="standby"
 
 	# tries_up ("Interface up" in the UI) is documented as "Downed interface
 	# will be deemed up after this many successful ping tests", i.e. N

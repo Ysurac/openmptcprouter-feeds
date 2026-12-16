@@ -510,6 +510,25 @@ return view.extend({
 		inheritFlag(o, '0');
 		o.modalonly = true;
 
+		// An interface's own: the tracker of the defaults section is no link
+		var interfaceOnly = function(section_id) {
+			return uci.get('omr-tracker', section_id, '.type') == 'interface' &&
+				form.AbstractValue.prototype.checkDepends.apply(this, arguments);
+		};
+
+		o = s.option(form.Flag, 'standby', _('Standby'),
+			_('Keep the interface down while another WAN in MPTCP is up, and bring it up only when none is. Set "Bring up on boot" off on the interface to keep it down from boot.'));
+		o.checkDepends = interfaceOnly;
+		o.modalonly = true;
+
+		o = s.option(form.Value, 'standby_delay', _('Standby delay'),
+			_('Seconds another WAN must be up before the interface is taken down again, and how long it stays down after boot while the other WANs come up.'));
+		o.datatype = 'uinteger';
+		o.placeholder = '300';
+		o.depends('standby', '1');
+		o.checkDepends = interfaceOnly;
+		o.modalonly = true;
+
 
 		/*
 		o = s.option(form.DynamicList, 'flush_conntrack', _('Flush conntrack table'),
