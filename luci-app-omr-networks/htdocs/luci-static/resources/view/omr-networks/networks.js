@@ -7,12 +7,18 @@
 'require network';
 'require fs';
 
-var CONFIGS = [ 'network', 'wireless', 'firewall', 'dhcp', 'unbound', 'openmptcprouter', 'shadowsocks-libev', 'shadowsocks-rust', 'dscp', 'upnpd' ];
+var CONFIGS = [ 'network', 'wireless', 'firewall', 'dhcp', 'unbound', 'openmptcprouter', 'shadowsocks-libev', 'shadowsocks-rust', 'dscp', 'upnpd', 'sqm' ];
 
 var callInterfaceDump = rpc.declare({
 	object: 'network.interface',
 	method: 'dump',
 	expect: { 'interface': [] }
+});
+
+var callUnixtime = rpc.declare({
+	object: 'luci',
+	method: 'getUnixtime',
+	expect: { result: 0 }
 });
 
 function ip2int(s) {
@@ -86,6 +92,7 @@ function ownedSections(n, s) {
 	// written by the mptcp init script for every interface
 	own('openmptcprouter', function(x, id) { return id == n && x['.type'] == 'interface'; });
 	own('dscp', function(x, id) { return id == n + '_dscp' && x['.type'] == 'classify' && x.src_ip == n; });
+	own('sqm', function(x, id) { return id == n + '_sqm' && x['.type'] == 'queue' && x.interface == 'br-' + n; });
 	return res;
 }
 
@@ -188,13 +195,17 @@ var USAGES = {
 	gaming: { isolate: '0', gaming: true }
 };
 
-// w: { usage, ssid, key, encryption, radios, ports }
-function createNetwork(w, dump) {
+// w: { usage, ssid, key, encryption, radios, ports, expire (s), down, up (Mbit/s) };
+// now: the router's time, in seconds
+function createNetwork(w, dump, now) {
 	var usage = w.usage, radios = L.toArray(w.radios), ports = L.toArray(w.ports);
 	if (!radios.length && !ports.length)
 		throw new Error(_('Choose Wi-Fi radios or ports for this network'));
+	// a failed time call gives 0: the network would be past its limit at once
+	if (+w.expire > 0 && !(now > 0))
+		throw new Error(_('Cannot read the router time'));
 	var taken = [];
-	[ 'network', 'firewall', 'dhcp', 'wireless', 'openmptcprouter', 'dscp' ].forEach(function(c) {
+	[ 'network', 'firewall', 'dhcp', 'wireless', 'openmptcprouter', 'dscp', 'sqm' ].forEach(function(c) {
 		uci.sections(c).forEach(function(s) { taken.push(s['.name']); if (s.name) taken.push(s.name); });
 	});
 	var n = pickName(usage, taken);
@@ -237,6 +248,17 @@ function createNetwork(w, dump) {
 		proto: 'static', device: 'br-' + n, ipaddr: net + '.1', netmask: '255.255.255.0',
 		multipath: 'off', ip4table: 'lan', omr_networks: usage
 	});
+	// /usr/libexec/omr-networks-expire turns the network off then
+	if (+w.expire > 0)
+		uci.set('network', n, 'omr_networks_expire', String(now + +w.expire));
+	// One cake for the whole network on its bridge. Seen from the router,
+	// what it sends there (sqm's upload) is the devices' download.
+	if (+w.down > 0 || +w.up > 0)
+		add('sqm', 'queue', n + '_sqm', {
+			enabled: '1', 'interface': 'br-' + n, qdisc: 'cake', script: 'piece_of_cake.qos', linklayer: 'none',
+			upload: String(Math.round(+w.down * 1000 || 0)), download: String(Math.round(+w.up * 1000 || 0)),
+			eqdisc_opts: 'dual-dsthost', iqdisc_opts: 'dual-srchost'
+		});
 	// dhcpv4: dnsmasq's init defaults it to disabled, no range without it
 	add('dhcp', 'dhcp', n, { 'interface': n, start: '100', limit: '150', leasetime: '12h', dhcpv4: 'server' });
 	syncList('dhcp', dnsmasqSid(), 'interface', n, true);
@@ -287,7 +309,7 @@ function createNetwork(w, dump) {
 
 function deleteNetwork(n) {
 	var s = {};
-	[ 'network', 'firewall', 'dhcp', 'wireless', 'openmptcprouter', 'dscp' ].forEach(function(c) { s[c] = uci.sections(c); });
+	[ 'network', 'firewall', 'dhcp', 'wireless', 'openmptcprouter', 'dscp', 'sqm' ].forEach(function(c) { s[c] = uci.sections(c); });
 	var owned = ownedSections(n, s);
 	if (owned.some(function(cs) { return cs[0] == 'network' && cs[1] == n + '_dev'; })) {
 		var br = lanBridge(s.network.filter(function(x) { return x['.type'] == 'device'; }));
@@ -357,11 +379,14 @@ return view.extend({
 			var ssids = uci.sections('wireless', 'wifi-iface').filter(function(w) { return w.network === i['.name']; })
 				.map(function(w) { return '%s (%s)'.format(w.ssid, w.device); });
 			var wired = L.toArray(uci.get('network', i['.name'] + '_dev', 'ports'));
+			var until = i.disabled == '1' ? _('Off') :
+				i.omr_networks_expire ? new Date(i.omr_networks_expire * 1000).toLocaleString() : _('Always');
 			return E('tr', { 'class': 'tr' }, [
 				E('td', { 'class': 'td' }, i['.name']),
 				E('td', { 'class': 'td' }, usageNames[i.omr_networks] || i.omr_networks),
 				E('td', { 'class': 'td' }, '%s/%s'.format(i.ipaddr, i.netmask)),
 				E('td', { 'class': 'td' }, ssids.concat(wired).join(', ')),
+				E('td', { 'class': 'td' }, until),
 				E('td', { 'class': 'td cbi-section-actions' }, E('button', {
 					'class': 'cbi-button cbi-button-remove',
 					'click': ui.createHandlerFn(this, function() {
@@ -382,6 +407,7 @@ return view.extend({
 					E('th', { 'class': 'th' }, _('Usage')),
 					E('th', { 'class': 'th' }, _('Subnet')),
 					E('th', { 'class': 'th' }, _('Wi-Fi and ports')),
+					E('th', { 'class': 'th' }, _('Until')),
 					E('th', { 'class': 'th' })
 				])
 			].concat(rows)) : E('em', _('None yet.'))
@@ -446,16 +472,35 @@ return view.extend({
 			choices.free.forEach(function(p) { o.value(p, '%s (%s)'.format(p, vlanDevs.indexOf(p) > -1 ? _('VLAN') : _('unused'))); });
 		}
 
+		o = s.option(form.ListValue, 'expire', _('Time limit'),
+			_('At the end, the network and its Wi-Fi are turned off. Delete it and create it again for a new access.'));
+		o.value('', _('None'));
+		o.value('3600', _('1 hour'));
+		o.value('14400', _('4 hours'));
+		o.value('86400', _('1 day'));
+		o.value('604800', _('1 week'));
+
+		// shortcut: no sqm section (OMR ships sqm.omrvpn) means sqm-scripts is absent, no limit offered then
+		if (uci.sections('sqm').length) {
+			o = s.option(form.Value, 'down', _('Download limit (Mbit/s)'),
+				_('For the whole network, shared by its devices. Empty: no limit.'));
+			o.datatype = 'ufloat';
+			o = s.option(form.Value, 'up', _('Upload limit (Mbit/s)'));
+			o.datatype = 'ufloat';
+		}
+
 		o = s.option(form.Button, '_create', ' ');
 		o.inputtitle = _('Create network');
 		o.inputstyle = 'apply';
 		o.onclick = function() {
-			return m.save(function() {
-				var w = {};
-				[ 'usage', 'ssid', 'key', 'encryption', 'radios', 'ports' ].forEach(function(k) {
-					w[k] = m.data.get('json', 'wizard', k);
+			return callUnixtime().then(function(now) {
+				return m.save(function() {
+					var w = {};
+					[ 'usage', 'ssid', 'key', 'encryption', 'radios', 'ports', 'expire', 'down', 'up' ].forEach(function(k) {
+						w[k] = m.data.get('json', 'wizard', k);
+					});
+					createNetwork(w, dump, now);
 				});
-				createNetwork(w, dump);
 			}).then(applyChanges, function() {});
 		};
 

@@ -1,0 +1,25 @@
+#!/bin/sh
+# Run each minute by cron: turns off a network of Network > Networks by usage
+# whose time limit is past, with its Wi-Fi. The limit is dropped then, so a
+# network turned on again by hand stays on.
+
+now="$(date +%s)"
+changed=""
+for n in $(uci -q show network | sed -n "s/^network\.\([^.]*\)\.omr_networks_expire=.*/\1/p"); do
+	until="$(uci -q get "network.${n}.omr_networks_expire")"
+	[ "$until" -le "$now" ] 2>/dev/null || continue
+	uci -q delete "network.${n}.omr_networks_expire"
+	uci -q set "network.${n}.disabled=1"
+	for w in $(uci -q show wireless | sed -n "s/^wireless\.\(${n}_[^.]*\)\.network='${n}'\$/\1/p"); do
+		uci -q set "wireless.${w}.disabled=1"
+	done
+	# sqm's iface hotplug needs DEVICE, which netifd gives on ifup only
+	[ -x /usr/lib/sqm/run.sh ] && /usr/lib/sqm/run.sh stop "br-${n}" >/dev/null 2>&1
+	logger -t omr-networks "time limit of the network ${n} reached, turned off"
+	changed=1
+done
+[ -n "$changed" ] || exit 0
+uci -q commit network
+uci -q commit wireless
+# netifd reads both configs; reload_config's change event is sometimes lost
+ubus call network reload
