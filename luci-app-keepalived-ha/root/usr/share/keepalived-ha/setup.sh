@@ -8,6 +8,7 @@
 #   option enabled       '1'
 #   option vip           '192.168.100.1'      (or CIDR; default prefix /24)
 #   option vip2          '192.168.100.254'    (optional: active/active)
+#   option dhcp_split    '0'      (1: half of the DHCP clients get vip2)
 #   option interface     'lan'    (logical iface resolved per-router, or a device)
 #   option vrid          '51'
 #   option advert_int    '1'
@@ -207,9 +208,13 @@ kaha_clear_generated() {
 	done
 }
 
-# Drop any gateway (3) / DNS (6) DHCP options we may have set on lan
+# Drop any gateway (3) / DNS (6) DHCP options we may have set on lan,
+# and the sections of the client split
 kaha_dhcp_clear() {
 	local o
+	kaha_uci -q show dhcp 2>/dev/null |
+		sed -n 's/^dhcp\.\(omr_ha_[a-zA-Z0-9_]*\)=.*/delete dhcp.\1/p' |
+		kaha_uci batch >/dev/null 2>&1
 	kaha_uci -q get dhcp.lan >/dev/null 2>&1 || return 0
 	for o in $(kaha_uci -q get dhcp.lan.dhcp_option); do
 		case "$o" in
@@ -218,11 +223,30 @@ kaha_dhcp_clear() {
 	done
 }
 
-kaha_dhcp_set() { # <vip ip>
+kaha_dhcp_set() { # <vip ip> [vip2 ip: split the clients]
+	local i b
 	kaha_uci -q get dhcp.lan >/dev/null 2>&1 || return 0
 	kaha_dhcp_clear
 	kaha_uci add_list dhcp.lan.dhcp_option="3,$1"
 	kaha_uci add_list dhcp.lan.dhcp_option="6,$1"
+	# Clients with an odd last MAC byte get vip2 as gateway: dnsmasq
+	# matches MACs by whole bytes only, so 128 patterns. A client keeps
+	# the same gateway on every lease. The dhcp-range tag (lan) is second
+	# class in dnsmasq, so this tag's option 3 wins over the lan one.
+	if [ -n "$2" ]; then
+		{
+			echo "set dhcp.omr_ha_vip2=tag"
+			echo "add_list dhcp.omr_ha_vip2.dhcp_option='3,$2'"
+			i=1
+			while [ "$i" -le 255 ]; do
+				b=$(printf '%02x' "$i")
+				echo "set dhcp.omr_ha_mac_$b=mac"
+				echo "set dhcp.omr_ha_mac_$b.mac='*:*:*:*:*:$b'"
+				echo "set dhcp.omr_ha_mac_$b.networkid=omr_ha_vip2"
+				i=$((i + 2))
+			done
+		} | kaha_uci batch >/dev/null
+	fi
 	kaha_uci commit dhcp
 	[ "$KAHA_NO_SERVICES" = "1" ] || /etc/init.d/dnsmasq restart >/dev/null 2>&1
 }
@@ -271,7 +295,7 @@ kaha_instance() { # <section> <name> <vip section> <vrid> <rank>
 kaha_apply() {
 	local my_ip="$1" pubkey="$2"
 	local enabled vip vip_ip vip_pfx iface ifdev vrid adv track trackp trackw dhcp routers
-	local vip2 vip2_ip vip2_pfx inst
+	local vip2 vip2_ip vip2_pfx inst split
 	local n idx i j r prio sname
 
 	# absorb LuCI-staged edits of keepalived config before reading it
@@ -302,6 +326,7 @@ kaha_apply() {
 	trackp=$(kaha_get keepalived.ha.track_proxy 1)
 	trackw=$(kaha_get keepalived.ha.track_wans 1)
 	dhcp=$(kaha_get keepalived.ha.manage_dhcp 1)
+	split=$(kaha_get keepalived.ha.dhcp_split 0)
 	routers=$(kaha_routers)
 	[ -n "$pubkey" ] || pubkey=$(kaha_get keepalived.ha.pubkey '')
 
@@ -472,7 +497,8 @@ kaha_apply() {
 
 	kaha_uci commit keepalived
 
-	[ "$dhcp" != "0" ] && kaha_dhcp_set "$vip_ip"
+	[ "$split" = "1" ] && [ -n "$vip2" ] || vip2_ip=''
+	[ "$dhcp" != "0" ] && kaha_dhcp_set "$vip_ip" "$vip2_ip"
 
 	kaha_cron_install
 
@@ -746,6 +772,7 @@ kaha_push_peer() { # <ip> <user> <pass>
 	json_add_string vip "$(kaha_get keepalived.ha.vip '')"
 	vip2=$(kaha_get keepalived.ha.vip2 '')
 	json_add_string vip2 "$vip2"
+	json_add_string dhcp_split "$(kaha_get keepalived.ha.dhcp_split 0)"
 	json_add_string interface "$(kaha_get keepalived.ha.interface lan)"
 	json_add_string vrid "$(kaha_get keepalived.ha.vrid 51)"
 	json_add_string advert_int "$(kaha_get keepalived.ha.advert_int 1)"
@@ -780,7 +807,7 @@ kaha_push_peer() { # <ip> <user> <pass>
 # node into keepalived.ha on this node (called by the rpcd setup_remote method)
 # Only enabled '0' disables: a sender without the field predates it and
 # always meant to enable.
-kaha_setup_remote_settings() { # <vip> <iface> <vrid> <adv> <track> <dhcp> <routers> <pubkey> <track_proxy> <track_wans> [enabled] [vip2]
+kaha_setup_remote_settings() { # <vip> <iface> <vrid> <adv> <track> <dhcp> <routers> <pubkey> <track_proxy> <track_wans> [enabled] [vip2] [dhcp_split]
 	local r enabled='1'
 	[ "${11:-}" = "0" ] && enabled='0'
 	kaha_uci -q delete keepalived.ha
@@ -788,6 +815,7 @@ kaha_setup_remote_settings() { # <vip> <iface> <vrid> <adv> <track> <dhcp> <rout
 	kaha_uci set keepalived.ha.enabled="$enabled"
 	kaha_uci set keepalived.ha.vip="$1"
 	[ -n "${12:-}" ] && kaha_uci set keepalived.ha.vip2="${12}"
+	[ "${13:-}" = "1" ] && kaha_uci set keepalived.ha.dhcp_split=1
 	kaha_uci set keepalived.ha.interface="${2:-lan}"
 	kaha_uci set keepalived.ha.vrid="${3:-51}"
 	kaha_uci set keepalived.ha.advert_int="${4:-1}"

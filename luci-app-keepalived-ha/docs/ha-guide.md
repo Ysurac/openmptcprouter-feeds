@@ -80,6 +80,7 @@ freshly filled-in, not-yet-deployed page looks like:
 | **Track proxy health** | Demote this router while its proxy (Shadowsocks, Shadowsocks-Rust, V2Ray or Xray) is not running, or is reported down by omr-tracker. On by default. |
 | **Track WAN health** | Demote this router *by one rank* when any multipath WAN has lost its address or is reported down by omr-tracker, so an otherwise equal router with all WANs healthy is preferred. On by default. |
 | **Advertise VIP via DHCP** | Set DHCP options 3 (gateway) and 6 (DNS) on the `lan` pool to the virtual IP, so clients use the shared address instead of one specific router. On by default. |
+| **Split DHCP clients between the virtual IPs** | Active/active only, with *Advertise VIP via DHCP* on: clients whose MAC address ends with an odd byte get the second virtual IP as gateway, the others the first one. Off by default. See [Active/active](#activeactive). |
 
 Nothing in this section takes effect on its own — the page has no
 Save & Apply. Use **Save & Deploy HA** below.
@@ -149,6 +150,10 @@ tabs of the keepalived app.
 
 - **DHCP options** `3,<vip>` and `6,<vip>` on the `lan` pool, when
   *Advertise VIP via DHCP* is on. dnsmasq is then restarted.
+- **With the DHCP client split**, a dnsmasq tag `omr_ha_vip2` carrying
+  `3,<second vip>`, and 128 `mac` sections `omr_ha_mac_01` to
+  `omr_ha_mac_ff` that put every MAC address ending with an odd byte in
+  that tag.
 - **The sync cron line** `* * * * * /etc/keepalived/scripts/rsync.sh`.
 - **The config-sync SSH key** (ed25519, `/etc/keepalived/keys/omr_ha_sync`),
   on the preferred master, with the public key pushed to the backups. It
@@ -212,12 +217,28 @@ router holds both. Balancing over the routers' **own** addresses instead
 would need BFD or a health check on the upstream router to drop the
 failed next hop, otherwise half of the flows go nowhere.
 
+### LAN clients
+
+By default the DHCP clients all get the first virtual IP as gateway, so
+they all go out through the router that holds it: active/active then only
+helps for traffic another router sends to the virtual IPs.
+
+Tick **Split DHCP clients between the virtual IPs** to share them out:
+clients whose MAC address ends with an odd byte get the second virtual IP
+as gateway, the others keep the first one. That is about half each, and a
+client always gets the same gateway, so a lease renewal never moves its
+connections to the other router. dnsmasq can only match MAC addresses by
+whole bytes, hence the 128 generated `mac` sections in the DHCP config.
+
+A client takes the new gateway at its next lease renewal, not at once. To
+pin one client to a router, give it a static lease with a tag of your own
+and set option 3 on that tag.
+
 What stays on the first virtual IP only:
 
-- **DHCP and DNS.** Option 3 and 6 still point at the first virtual IP,
-  and dnsmasq runs on the router that holds it. LAN clients that get their
-  gateway by DHCP therefore all use the first router; active/active is
-  for traffic routed to the virtual IPs by another router.
+- **DHCP and DNS.** dnsmasq runs on the router that holds the first
+  virtual IP, and option 6 points at it for every client, also the ones
+  sent to the second router.
 - **dnsmasq and dropbear switching.** keepalived's hotplug scripts start
   and stop them on `OMR_HA` state changes only. `OMR_HA2` has
   `services '0'`, which the hotplug skips: without it a router that is
@@ -289,8 +310,9 @@ can also set the options with `uci` and then apply.
 - **Inbound port forwards on the VPS** target one user's tunnel and need
   a VPS-side failover mechanism of their own. This package only handles
   the LAN side.
-- **In active/active, DHCP clients use the first virtual IP only.** The
-  second address only helps for traffic another router sends to it.
+- **In active/active, DHCP clients use the first virtual IP** unless the
+  DHCP client split is on. Clients with a static address keep the gateway
+  they were given.
 - **The routers must share a LAN segment** — VRRP advertisements and the
   virtual IP are layer-2 local.
 

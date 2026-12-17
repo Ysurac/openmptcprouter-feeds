@@ -347,6 +347,9 @@ return view.extend({
 			_('Set DHCP options 3 (gateway) and 6 (DNS) to the virtual IP on the lan pool.'));
 		o.default = '1';
 
+		o = s.option(form.Flag, 'dhcp_split', _('Split DHCP clients between the virtual IPs'),
+			_('With a second virtual IP and "Advertise VIP via DHCP": clients whose MAC address ends with an odd byte get the second virtual IP as gateway, the others the first one. A client always gets the same gateway. DNS stays on the first virtual IP.'));
+
 		return m.render().then((mapEl) => {
 			const deploySection = E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, _('Deploy')),
