@@ -555,7 +555,25 @@ _uci_lock() {
 	echo "$$" > "$_UCI_LOCK/pid"
 	_uci_locked=1
 }
+# fw4 reads the pending changes too: a reload during a run (each ifup does
+# one) loaded the sections built so far, and firewall.omr-server, which it
+# runs under this lock, committed them. Always after _uci_lock, as omr-bypass
+# runs fw4 under its own lock, and released before this script runs fw4.
+_fw4_lock() {
+	local _i=0
+	exec 1000>/var/run/fw4.lock
+	# busybox flock has no timeout
+	until flock -n 1000; do
+		_i=$((_i + 1))
+		if [ "$_i" -ge 60 ]; then
+			logger -t "omr-dscp" "fw4 still running after ${_i}s, going on"
+			return
+		fi
+		sleep 1
+	done
+}
 _uci_unlock() {
+	exec 1000>&-
 	[ "$_uci_locked" = "1" ] && rm -rf "$_UCI_LOCK"
 	_uci_locked=""
 }
@@ -599,9 +617,10 @@ _uci_commit_changed() {
 }
 
 start_service() {
-	local fw_before dhcp_before fw_all dhcp_all fw_pending dhcp_pending fw_restarted=""
+	local fw_before dhcp_before fw_all dhcp_all fw_pending dhcp_pending fw_file dhcp_file fw_restarted=""
 	fw_before="$(_dscp_fw_state | md5sum)"
 	_uci_lock
+	_fw4_lock
 	# under the lock: it covers the omr-bypass sections, which a run of
 	# omr-bypass changes
 	dhcp_before="$(_dscp_dhcp_state | md5sum)"
@@ -613,6 +632,8 @@ start_service() {
 	dhcp_all="$(uci -q -X show dhcp | md5sum)"
 	fw_pending="$(uci -q changes firewall)"
 	dhcp_pending="$(uci -q changes dhcp)"
+	fw_file="$(md5sum < /etc/config/firewall)"
+	dhcp_file="$(md5sum < /etc/config/dhcp)"
 	# Cleanup
 	_cleanup
 	disableipv6="$(uci -q get openmptcprouter.settings.disable_ipv6)"
@@ -631,6 +652,11 @@ start_service() {
 	_dscp_domains=""
 	config_foreach _add_dscp_domain domains
 	_add_dscp_dnsmasq_ipsets
+	# Another program committed during this run, and with it the sections
+	# built so far: once the others are dropped as unchanged, only those were
+	# left. And its fw4 reload may have loaded only those.
+	[ "$(md5sum < /etc/config/dhcp)" = "$dhcp_file" ] || dhcp_pending="committed"
+	[ "$(md5sum < /etc/config/firewall)" = "$fw_file" ] || { fw_pending="committed"; fw_before=""; }
 	_uci_commit_changed dhcp "$dhcp_all" "$dhcp_pending"
 	_uci_commit_changed firewall "$fw_all" "$fw_pending"
 	_uci_unlock
@@ -667,6 +693,7 @@ start_service() {
 
 stop_service() {
 	_uci_lock
+	_fw4_lock
 	_cleanup
 	uci -q commit dhcp
 	uci -q commit firewall

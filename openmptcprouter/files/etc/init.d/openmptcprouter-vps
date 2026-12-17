@@ -11,6 +11,7 @@ EXTRA_COMMANDS="set_pihole backup_send backup_get backup_list set_vps_firewall g
 . /usr/lib/unbound/iptools.sh
 # omr_vps_curl: curl with the VPS API certificate public key pinned
 . "${OMR_LIB_DIR:-/usr/share/omr/lib}/omr-vps-curl.sh"
+[ -r "${OMR_LIB_DIR:-/usr/share/omr/lib}/omr-uci-lock.sh" ] && . "${OMR_LIB_DIR:-/usr/share/omr/lib}/omr-uci-lock.sh"
 
 if [ -e /usr/sbin/iptables-nft ]; then
 	IPTABLES="/usr/sbin/iptables-nft"
@@ -1608,7 +1609,8 @@ _gre_tunnel_outdated() {
 	return 1
 }
 
-# The sections of public IP <i>, which the VPS no longer has
+# The sections of public IP <i>, which the VPS no longer has, but its place
+# in the vpn zone
 _gre_drop_tunnel() {
 	local i=$1 pkg
 	uci -q batch <<-EOF >/dev/null
@@ -1616,8 +1618,6 @@ _gre_drop_tunnel() {
 		delete network.oip${i}
 		delete network.oip${i}_route
 		delete network.oip${i}_mark
-		del_list firewall.zone_vpn.network="oip${i}gre"
-		del_list firewall.zone_vpn.network="oip${i}"
 	EOF
 	for pkg in shadowsocks-libev shadowsocks-rust; do
 		_gre_uci_pkg "$pkg" || continue
@@ -1635,6 +1635,7 @@ _gre_drop_tunnel() {
 _get_gre_tunnel() {
 	local gre_tunnel_state vpnip_local tunnels tunnel i peeraddr ipaddr publicaddr ssport
 	local ssrust_psk ssrust_method ssrust_password ss2022 changed dropped pkg
+	local zone_add zone_del intf
 	[ -z "$vps_config" ] && vps_config=$(_get_json "config")
 	[ -z "$vps_config" ] && return
 	gre_tunnel_state="$(echo "$vps_config" | jsonfilter -q -e '@.gre_tunnel.enabled')"
@@ -1698,8 +1699,7 @@ _get_gre_tunnel() {
 				set network.oip${i}_mark.lookup="667${i}"
 				set network.oip${i}_mark.priority='2'
 			EOF
-			_gre_zone_vpn_add "oip${i}gre"
-			_gre_zone_vpn_add "oip${i}"
+			zone_add="$zone_add oip${i}gre oip${i}"
 			# hi1 for both: 1930-omr-shadowsocks renamed libev's "hi" to hi1,
 			# and the redirs of the public IPs had the init's defaults
 			if _gre_uci_pkg shadowsocks-libev && [ -n "$ssport" ]; then
@@ -1724,6 +1724,7 @@ _get_gre_tunnel() {
 	if [ -n "$gre_tunnel_state" ] && _vps_config_valid; then
 		while [ -n "$(uci -q get network.oip${i}gre)" ]; do
 			_gre_drop_tunnel "$i"
+			zone_del="$zone_del oip${i}gre oip${i}"
 			changed=1
 			dropped=1
 			i=$((i+1))
@@ -1731,7 +1732,18 @@ _get_gre_tunnel() {
 	fi
 	[ -n "$changed" ] || return 0
 	logger -t "OMR-VPS" "GRE tunnels of the server public IPs updated"
-	for pkg in network firewall shadowsocks-libev shadowsocks-rust xray v2ray; do
+	# Not in the loops above: they can be longer than omr-bypass waits for
+	# the lock
+	omr_uci_lock
+	for intf in $zone_add; do
+		_gre_zone_vpn_add "$intf"
+	done
+	for intf in $zone_del; do
+		uci -q del_list firewall.zone_vpn.network="$intf"
+	done
+	[ -n "$(uci -q changes firewall)" ] && uci -q commit firewall
+	omr_uci_unlock
+	for pkg in network shadowsocks-libev shadowsocks-rust xray v2ray; do
 		[ -n "$(uci -q changes "$pkg")" ] && uci -q commit "$pkg"
 	done
 	# Committed only, the new or changed tunnels waited for an unrelated
@@ -1983,6 +1995,7 @@ _get_vxlan() {
 		[ -z "$vxlan_peeraddr" ] && return
 		[ "$vxlan_mode" = "l3" ] && [ -z "$vxlan_ipaddr" ] && return
 		if [ "$(uci -q get network.omrvxlan.peeraddr)" != "$vxlan_peeraddr" ] || [ "$(uci -q get network.omrvxlan.vid)" != "$vxlan_vni" ] || [ "$(uci -q get network.omrvxlan.port)" != "$vxlan_port" ] || [ "$(uci -q get network.omrvxlan.mtu)" != "$vxlan_mtu" ] || { [ "$vxlan_mode" = "l2" ] && [ -z "$(uci -q get network.${vxlan_bridge_section:-$_bridge_name}.ports | grep 'omrvxlan')" ]; } || { [ "$vxlan_mode" = "l2" ] && [ -n "$vxlan_bridge_section" ] && [ "$vxlan_bridge_if_stored" != "$vxlan_bridge_if" ]; } || { [ "$vxlan_mode" = "l3" ] && [ "$(uci -q get network.omrvxlanip.ipaddr)" != "$vxlan_ipaddr" ]; }; then
+			omr_uci_lock
 			# If the mode changed since the last run, unwind whichever mode's
 			# state is currently on disk before applying the new one. Also
 			# unwind an L2 bridge whose target interface changed, so the
@@ -2022,6 +2035,7 @@ _get_vxlan() {
 				set firewall.omrvxlan.dest_port='${vxlan_port:-4789}'
 				commit firewall
 			EOF
+			omr_uci_unlock
 			logger -t "OMR-VPS" "VXLAN tunnel configured over the VPN (mode: $vxlan_mode)"
 			ifup omrvxlan >/dev/null 2>&1
 			ubus call network reload >/dev/null 2>&1
@@ -2045,6 +2059,7 @@ _get_vxlan() {
 			fi
 		fi
 	elif [ -n "$(uci -q get network.omrvxlan)" ]; then
+		omr_uci_lock
 		[ -n "$(uci -q get network.omrvxlanip)" ] && _vxlan_teardown_l3
 		[ -n "$(_vxlan_active_bridge_section)" ] && _vxlan_leave_lan_bridge
 		ifdown omrvxlan >/dev/null 2>&1
@@ -2054,6 +2069,7 @@ _get_vxlan() {
 		EOF
 		uci -q delete firewall.omrvxlan
 		uci -q commit firewall
+		omr_uci_unlock
 		ubus call network reload >/dev/null 2>&1
 		"$FIREWALL_INIT" reload >/dev/null 2>&1
 		logger -t "OMR-VPS" "VXLAN tunnel removed"
@@ -3222,10 +3238,12 @@ _vps_firewall_redirect_port() {
 		src_dport=$dest_port
 	fi
 	if [ "$dmz" = "1" ] && [ "$src_dport" != "2-64999" ]; then
+		omr_uci_lock
 		uci -q batch <<-EOF >/dev/null
 			set firewall.${section}.src_dport='2-64999'
 			commit firewall
 		EOF
+		omr_uci_unlock
 		src_dport='2-64999'
 	fi
 	[ -n "$src_dport" ] && src_dport=$(echo $src_dport | sed 's/:/-/')

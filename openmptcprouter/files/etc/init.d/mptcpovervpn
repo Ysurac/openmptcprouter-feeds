@@ -10,6 +10,15 @@ AWG_OPTS="jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5"
 	USE_PROCD=1
 }
 
+[ -r "${OMR_LIB_DIR:-/usr/share/omr/lib}/omr-uci-lock.sh" ] && . "${OMR_LIB_DIR:-/usr/share/omr/lib}/omr-uci-lock.sh"
+
+# uci batch for the ones that commit the firewall config too
+_fw_batch() {
+	omr_uci_lock
+	uci -q batch
+	omr_uci_unlock
+}
+
 wireguard_restart() {
 	local interface=$1
 	case "$(uci -q get network.${interface}.proto)" in
@@ -140,7 +149,7 @@ mptcp_over_vpn() {
 			# turned off for a WAN that stays
 			_tunnel_gone "wg${interface}"
 			_tunnel_gone "ovpn${interface}"
-			uci -q batch <<-EOF >/dev/null
+			_fw_batch <<-EOF >/dev/null
 				delete openmptcprouter.${interface}
 				delete network.ovpn${interface}
 				delete network.wg${interface}
@@ -170,7 +179,7 @@ mptcp_over_vpn() {
 			[ -z "$(uci -q get openmptcprouter.ovpn${interface}.multipath)" ] && multipath=$(uci -q get network.${interface}.multipath)
 			[ -n "$(uci -q get openmptcprouter.ovpn${interface}.multipath)" ] && multipath=$(uci -q get openmptcprouter.ovpn${interface}.multipath)
 			[ -z "$multipath" ] && multipath="on"
-			uci -q batch <<-EOF >/dev/null
+			_fw_batch <<-EOF >/dev/null
 				delete network.wg${interface}
 				delete openmptcprouter.wg${interface}
 				commit openmptcprouter
@@ -179,7 +188,7 @@ mptcp_over_vpn() {
 				commit firewall
 			EOF
 
-				uci -q batch <<-EOF >/dev/null
+				_fw_batch <<-EOF >/dev/null
 					set network.ovpn${interface}=interface
 					set network.ovpn${interface}.device="tun${id}"
 					set network.ovpn${interface}.defaultroute='0'
@@ -246,7 +255,7 @@ mptcp_over_vpn() {
 					uci -q delete network.@${peer}[0] || break
 				done
 			done
-			uci -q batch <<-EOF >/dev/null
+			_fw_batch <<-EOF >/dev/null
 				delete network.ovpn${interface}
 				delete openvpn.${interface}
 				commit openvpn
@@ -257,7 +266,7 @@ mptcp_over_vpn() {
 				commit firewall
 			EOF
 
-				uci -q batch <<-EOF >/dev/null
+				_fw_batch <<-EOF >/dev/null
 					set network.wg${interface}=interface
 					set network.wg${interface}.nohostroute='1'
 					set network.wg${interface}.proto="${vpn}"
@@ -320,7 +329,7 @@ mptcp_over_vpn() {
 		[ -z "$multipath" ] && multipath="on"
 		_tunnel_gone "wg${interface}"
 		_tunnel_gone "ovpn${interface}"
-		uci -q batch <<-EOF >/dev/null
+		_fw_batch <<-EOF >/dev/null
 			delete network.wg${interface}
 			delete network.@wireguard_wg${interface}[0]
 			delete network.@amneziawg_wg${interface}[0]
@@ -344,7 +353,7 @@ mptcp_over_vpn() {
 		[ "$intf" = "$interface" ] && intf="$(echo ${interface} | sed 's/wg//g')"
 		if [ -n "$intf" ] && [ "$intf" != "$interface" ] && [ "$(uci -q get network.${intf})" = "" ]; then
 			_tunnel_gone "${interface}"
-			uci -q batch <<-EOF >/dev/null
+			_fw_batch <<-EOF >/dev/null
 				delete network.${interface}
 				delete network.@wireguard_${interface}[0]
 				delete network.@amneziawg_${interface}[0]

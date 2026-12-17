@@ -8,6 +8,7 @@ USE_PROCD=1
 
 . /lib/functions/network.sh
 [ -r /usr/share/omr/lib/omr-state.sh ] && . /usr/share/omr/lib/omr-state.sh
+[ -r /usr/share/omr/lib/omr-uci-lock.sh ] && . /usr/share/omr/lib/omr-uci-lock.sh
 
 omr_intf_del() {
 	[ -z "$1" ] && return
@@ -245,8 +246,10 @@ omr_defaultgw() {
 	ks=0
 	[ "$(uci -q get openmptcprouter.settings.defaultgw)" = "0" ] && ks=1
 	if [ -n "$(uci -q get firewall.omr_killswitch)" ] && [ "$(uci -q get firewall.omr_killswitch.enabled)" != "$ks" ]; then
+		omr_uci_lock
 		uci -q set firewall.omr_killswitch.enabled="$ks"
 		uci -q commit firewall
+		omr_uci_unlock
 		/etc/init.d/firewall reload >/dev/null 2>&1
 	fi
 
@@ -270,6 +273,20 @@ omr_defaultgw() {
 			while ip -"$fam" rule del pref $((OMR_DEFAULTGW_RULE_PREF + 1)) iif lo lookup main >/dev/null 2>&1; do :; done
 		fi
 	done
+}
+
+# _omr_auto_helper <0|1>: on every network reload, so only when it changes:
+# the commit wrote out what omr-dscp and omr-bypass were building
+_omr_auto_helper() {
+	[ "$(uci -q get firewall.zone_lan.auto_helper):$(uci -q get firewall.zone_wan.auto_helper):$(uci -q get firewall.zone_vpn.auto_helper)" = "$1:$1:$1" ] && return
+	omr_uci_lock
+	uci -q batch <<-EOF >/dev/null
+		set firewall.zone_lan.auto_helper='$1'
+		set firewall.zone_wan.auto_helper='$1'
+		set firewall.zone_vpn.auto_helper='$1'
+		commit firewall
+	EOF
+	omr_uci_unlock
 }
 
 start_service() {
@@ -335,12 +352,7 @@ start_service() {
 	fi
 
 	if [ "$(uci -q get openmptcprouter.settings.sipalg)" = "0" ]; then
-		uci -q batch <<-EOF >/dev/null
-			set firewall.zone_lan.auto_helper='0'
-			set firewall.zone_wan.auto_helper='0'
-			set firewall.zone_vpn.auto_helper='0'
-			commit firewall
-		EOF
+		_omr_auto_helper 0
 		# This runs on every network reload: wait and unload only what is
 		# still loaded.
 		if [ -d /sys/module/nf_nat_sip ]; then
@@ -349,12 +361,7 @@ start_service() {
 		fi
 		[ -d /sys/module/nf_conntrack_sip ] && rmmod nf_conntrack_sip >/dev/null 2>&1
 	else
-		uci -q batch <<-EOF >/dev/null
-			set firewall.zone_lan.auto_helper='1'
-			set firewall.zone_wan.auto_helper='1'
-			set firewall.zone_vpn.auto_helper='1'
-			commit firewall
-		EOF
+		_omr_auto_helper 1
 		if [ ! -d /sys/module/nf_nat_sip ]; then
 			modprobe -q nf_conntrack_sip >/dev/null 2>&1
 			sleep 2
