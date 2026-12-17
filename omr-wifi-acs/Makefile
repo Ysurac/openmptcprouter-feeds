@@ -15,13 +15,15 @@ define Package/$(PKG_NAME)
 SECTION:=net
 CATEGORY:=Network
 DEPENDS:=+iw +jsonfilter
-TITLE:=Wi-Fi channel re-optimization
+TITLE:=Wi-Fi channel re-optimization and Wi-Fi Insight
 endef
 
 define Package/$(PKG_NAME)/description
 Restarts a Wi-Fi radio set to channel auto when its channel stays busy with
 the traffic of others, so that hostapd chooses the least busy channel again.
 Only with no client connected or in the quiet hours, every 6 hours at most.
+Also records, for every radio, the airtime of its channel used by itself, by
+other Wi-Fi networks and by non-Wi-Fi interference, for 24 hours.
 endef
 
 define Package/$(PKG_NAME)/conffiles

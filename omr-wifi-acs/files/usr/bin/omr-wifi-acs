@@ -106,6 +106,48 @@ _radio() {
 	echo "$active $busy $tx $count $last" > "$STATE_DIR/$radio"
 }
 
+# Wi-Fi Insight: for every radio, the share of the last run's airtime of
+# the channel in use, kept 24 hours in $STATE_DIR/<radio>.history as
+# "time channel own other_wifi non_wifi noise" (per mille, dBm). Own is
+# sent plus received from its own clients, other Wi-Fi is frames of other
+# networks, non-Wi-Fi is the rest of the busy time: energy the radio could
+# not decode (microwave ovens, Bluetooth, video senders...). mt76 counts
+# its own transmit time in the busy time. Without a spectral scan (mt76
+# has none) the source of non-Wi-Fi energy cannot be told apart.
+_insight() {
+	local radio="$1" ifname line
+	echo "$radio" | grep -qE '^[A-Za-z0-9_]+$' || return
+	ifname="$(echo "$WSTATUS" | jsonfilter -q -e "@['$radio'].interfaces[0].ifname")"
+	ifname="${ifname%%[[:space:]]*}"
+	[ -n "$ifname" ] || return
+	mkdir -p "$STATE_DIR"
+	line="$(iw dev "$ifname" survey dump 2>/dev/null | awk -v now="$NOW" -v last="$STATE_DIR/$radio.last" '
+		function pm(x) { x = int(x * 1000 / da); return x < 0 ? 0 : (x > 1000 ? 1000 : x) }
+		/^Survey data/ { use = 0 }
+		/frequency:/ { use = /in use/; if (use) f = $2 }
+		use && /noise:/ { n = $2 }
+		use && /channel active time:/ { a = $4 }
+		use && /channel busy time:/ { b = $4 }
+		use && /channel receive time:/ { r = $4 }
+		use && /channel BSS receive time:/ { s = $5 }
+		use && /channel transmit time:/ { t = $4 }
+		END {
+			if (a == "" || b == "") exit
+			r += 0; s += 0; t += 0
+			if ((getline p < last) > 0) split(p, o, " ")
+			close(last)
+			print f, a, b, r, s, t > last
+			# a new channel or a restarted radio: only a new baseline
+			if (o[1] != f || a <= o[2] || b < o[3] || r < o[4] || s < o[5] || t < o[6]) exit
+			da = a - o[2]
+			ch = f == 5935 ? 2 : f >= 5955 ? (f - 5950) / 5 : (f >= 5000 ? (f - 5000) / 5 : (f == 2484 ? 14 : (f - 2407) / 5))
+			printf "%d %d %d %d %d %d\n", now, ch, pm(t - o[6] + s - o[5]), pm(r - o[4] - (s - o[5])), pm(b - o[3] - (r - o[4]) - (t - o[6])), n
+		}')"
+	[ -n "$line" ] || return
+	{ awk -v old=$((NOW - 86400)) '$1 > old' "$STATE_DIR/$radio.history" 2>/dev/null; echo "$line"; } > "$STATE_DIR/$radio.history.tmp" &&
+		mv "$STATE_DIR/$radio.history.tmp" "$STATE_DIR/$radio.history"
+}
+
 config_load omr-wifi-acs
 config_get threshold settings threshold 50
 config_get checks settings checks 3
@@ -114,3 +156,8 @@ config_get quiet_stop settings quiet_stop "05:00"
 case "$threshold" in ""|*[!0-9]*) threshold=50 ;; esac
 case "$checks" in ""|*[!0-9]*|0) checks=3 ;; esac
 config_list_foreach settings radio _radio
+
+WSTATUS="$(ubus -S call network.wireless status 2>/dev/null)"
+for r in $(uci -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do
+	_insight "$r"
+done
