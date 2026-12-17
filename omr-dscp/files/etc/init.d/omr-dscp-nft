@@ -534,8 +534,15 @@ _uci_lock() {
 	local _i=0 _pid
 	while ! mkdir "$_UCI_LOCK" 2>/dev/null; do
 		_pid="$(cat "$_UCI_LOCK/pid" 2>/dev/null)"
-		if [ -n "$_pid" ] && ! kill -0 "$_pid" 2>/dev/null; then
-			rm -rf "$_UCI_LOCK"
+		# Left by a killed process: one waiter at a time, and only if it is
+		# still that pid's, or the second removed the first one's new lock
+		if [ -n "$_pid" ] && ! kill -0 "$_pid" 2>/dev/null && mkdir "$_UCI_LOCK/gone" 2>/dev/null; then
+			if [ "$(cat "$_UCI_LOCK/pid" 2>/dev/null)" = "$_pid" ]; then
+				mv "$_UCI_LOCK" "$_UCI_LOCK.$$"
+				rm -rf "$_UCI_LOCK.$$"
+			else
+				rmdir "$_UCI_LOCK/gone"
+			fi
 			continue
 		fi
 		_i=$((_i + 1))

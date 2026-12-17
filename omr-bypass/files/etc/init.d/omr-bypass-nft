@@ -3161,11 +3161,18 @@ _omr_lock() {
 	local _lock_wait=0 _lock_pid
 	while ! mkdir "$_OMR_LOCK" 2>/dev/null; do
 		# A holder killed before its trap could run left the lock, and
-		# every later run gave up here until a reboot.
+		# every later run gave up here until a reboot. One waiter at a
+		# time, and only if it is still that pid's, or the second removed
+		# the first one's new lock.
 		_lock_pid="$(cat "$_OMR_LOCK/pid" 2>/dev/null)"
-		if [ -n "$_lock_pid" ] && ! kill -0 "$_lock_pid" 2>/dev/null; then
-			logger -t "omr-bypass" "Removing the lock of pid $_lock_pid, which is gone"
-			rm -rf "$_OMR_LOCK"
+		if [ -n "$_lock_pid" ] && ! kill -0 "$_lock_pid" 2>/dev/null && mkdir "$_OMR_LOCK/gone" 2>/dev/null; then
+			if [ "$(cat "$_OMR_LOCK/pid" 2>/dev/null)" = "$_lock_pid" ]; then
+				logger -t "omr-bypass" "Removing the lock of pid $_lock_pid, which is gone"
+				mv "$_OMR_LOCK" "$_OMR_LOCK.$$"
+				rm -rf "$_OMR_LOCK.$$"
+			else
+				rmdir "$_OMR_LOCK/gone"
+			fi
 			continue
 		fi
 		_lock_wait=$((_lock_wait + 1))
