@@ -1316,7 +1316,11 @@ return view.extend({
 				 * only answers peers if the VPS forwards its listen port. A
 				 * redirect from the vpn zone is what openmptcprouter-vps has the
 				 * VPS forward to the router (an ACCEPT rule only opens the port
-				 * on the VPS itself); without dest_ip it targets the router. */
+				 * on the VPS itself); without dest_ip it targets the router.
+				 * That redirect changes nothing on the router, the VPS already
+				 * sent it to its tunnel address, so fw4 does not accept it as
+				 * a redirection: the <rule>_vpsin rule does, and
+				 * openmptcprouter-vps keeps it off the VPS. */
 				if (protoval == 'wireguard' && L.hasSystemFeature('firewall')) {
 					const vpsrule = 'vps_wg_' + ifc.getName();
 
@@ -1337,10 +1341,19 @@ return view.extend({
 						uci.set('firewall', vpsrule, 'proto', 'udp');
 						uci.set('firewall', vpsrule, 'src_dport', this.section.formvalue(section_id, 'listen_port'));
 						uci.set('firewall', vpsrule, 'target', 'DNAT');
+						if (!uci.get('firewall', vpsrule + '_vpsin'))
+							uci.add('firewall', 'rule', vpsrule + '_vpsin');
+						uci.set('firewall', vpsrule + '_vpsin', 'name', 'Allow-WireGuard-' + ifc.getName());
+						uci.set('firewall', vpsrule + '_vpsin', 'src', 'vpn');
+						uci.set('firewall', vpsrule + '_vpsin', 'proto', 'udp');
+						uci.set('firewall', vpsrule + '_vpsin', 'dest_port', this.section.formvalue(section_id, 'listen_port'));
+						uci.set('firewall', vpsrule + '_vpsin', 'target', 'ACCEPT');
 					};
 					o.remove = function() {
-						if (uci.get('firewall', vpsrule))
-							uci.remove('firewall', vpsrule);
+						[ vpsrule, vpsrule + '_vpsin' ].forEach(function(r) {
+							if (uci.get('firewall', r))
+								uci.remove('firewall', r);
+						});
 					};
 				}
 
@@ -1619,8 +1632,10 @@ return view.extend({
 		s.handleRemove = function(section_id, ev) {
 			return network.deleteNetwork(section_id).then(L.bind(function(section_id, ev) {
 				/* OMR: the VPS would keep forwarding the WireGuard port */
-				if (uci.get('firewall', 'vps_wg_' + section_id))
-					uci.remove('firewall', 'vps_wg_' + section_id);
+				[ 'vps_wg_' + section_id, 'vps_wg_' + section_id + '_vpsin' ].forEach(function(r) {
+					if (uci.get('firewall', r))
+						uci.remove('firewall', r);
+				});
 				return form.GridSection.prototype.handleRemove.apply(this, [section_id, ev]);
 			}, this, section_id, ev));
 		};
