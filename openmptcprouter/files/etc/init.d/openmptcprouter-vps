@@ -870,6 +870,13 @@ _set_awg_from_vps() {
 	return $changed
 }
 
+# _other_key <path in vps_config> <uci option>: the VPS has a key, another one
+_other_key() {
+	local key
+	key="$(echo "$vps_config" | jsonfilter -q -e "$1")"
+	[ -n "$key" ] && [ "$key" != "$(uci -q get "$2")" ]
+}
+
 # get_openvpn_key <server>: rc.common passes the server as $1 (it read $2, always
 # empty, so no key was ever fetched and _login logged an empty server name)
 get_openvpn_key() {
@@ -884,6 +891,15 @@ get_openvpn_key() {
 	local keys_changed=""
 	_set_wgkey_from_vps && keys_changed=1
 	_set_awg_from_vps && keys_changed=1
+	# The proxy and the other VPNs still have the keys of the server left:
+	# the sync never takes those of a backup, so it refused the router until
+	# the master was back. A read only user has the VPN and the proxy of
+	# each server too. omr-schedule runs the sync within a minute.
+	if [ "$(echo "$vps_config" | jsonfilter -q -e '@.user.permission')" = "ro" ] || \
+	   { [ "$(uci -q get shadowsocks-rust.sss0.disabled)" = "0" ] && _other_key '@.shadowsocks_go.config.password' shadowsocks-rust.sss0.password; } || \
+	   { [ "$(uci -q get mqvpn.settings.enable)" = "1" ] && _other_key '@.mqvpn.key' mqvpn.auth.key; }; then
+		_want_config && keys_changed=1
+	fi
 	[ -n "$keys_changed" ] && uci -q commit openmptcprouter
 	openvpn_client_key="$(echo "$vps_config" | jsonfilter -q -e '@.openvpn.client_key')"
 	[ -n "$openvpn_client_key" ] && {
