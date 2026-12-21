@@ -12,6 +12,7 @@
 //        omr-reports save             copy the live day files to db_dir
 //        omr-reports cron             compact old days, send the mail summary
 //        omr-reports report <period> [YYYYMMDD] [device]
+//        omr-reports games            gaming priority, once (the sampler does it each minute)
 //        omr-reports rpc list|call <method>   (rpcd plugin)
 //
 // The day being collected is in /var/run/omr-reports (tmpfs, written each
@@ -43,6 +44,11 @@ const NO_HOST = { DNS: 1, MDNS: 1, LLMNR: 1, NetBIOS: 1, DHCP: 1, DHCPV6: 1, NTP
 const EVENTS = { 'new': 1, detected: 1, 'detection-update': 1, guessed: 1, 'not-detected': 1, update: 1, end: 1, idle: 1 };
 const RE_MAC = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/;
 const RE_IP = /^[0-9a-fA-F.:]{2,45}$/;
+// a device with this much traffic of the nDPI category Game today plays
+const GAME_MIN = 100000;
+// and keeps the priority this long after it last played
+const GAME_KEEP = 7 * 86400;
+const RE_GAME_SID = /^omr_game_([0-9a-f]{12})$/;
 
 function conf() {
 	let c = cursor();
@@ -64,6 +70,7 @@ function conf() {
 		port = 7000;
 	return {
 		enabled: s.enabled == '1', db, save, months, host, port,
+		game: s.enabled == '1' && s.game_priority == '1',
 		mail: s.mail in [ 'daily', 'weekly', 'monthly' ] ? s.mail : 'none',
 		mailto: c.get('mail', 'default', 'to'),
 		sysname: c.get_first('system', 'system', 'hostname') || 'OpenMPTCProuter'
@@ -835,6 +842,77 @@ function add_minute(h, l, devs) {
 			hr.peak[k] = m[k];
 }
 
+// Gaming priority: a DSCP rule (omr-dscp classify omr_game_<mac>) per device
+// seen playing, CS4 like the Gaming network of omr-networks, on its IPv4
+// address of the moment. The times it last played are in LIVE_DIR (tmpfs):
+// after a reboot, the rules there keep GAME_KEEP more. Off: rules removed.
+function games(c, now) {
+	let u = cursor();
+	// omr-dscp is not installed
+	if (u.get_all('dscp') == null)
+		return;
+	let path = `${LIVE_DIR}/games.json`, st = readjson(path), own = {}, keep = {}, changed = false;
+	u.foreach('dscp', 'classify', (s) => {
+		if (match(s['.name'], RE_GAME_SID))
+			own[s['.name']] = s;
+	});
+	if (type(st) != 'object') {
+		st = {};
+		for (let sid in own) {
+			let h = substr(sid, 9);
+			st[join(':', map([ 0, 2, 4, 6, 8, 10 ], (i) => substr(h, i, 2)))] = now;
+		}
+	}
+	let d = c.game ? readjson(`${LIVE_DIR}/${ymd(now)}.json`) : null;
+	for (let mac, dv in d?.devices || {}) {
+		if (!match(mac, RE_MAC) || type(dv?.apps) != 'object')
+			continue;
+		let b = 0;
+		for (let app, v in dv.apps)
+			if (d.cats?.[app] == 'Game' && type(v) == 'array')
+				b += (+v[0] || 0) + (+v[1] || 0);
+		if (b >= GAME_MIN)
+			st[mac] = now;
+	}
+	if (now - neigh_ts >= 60)
+		refresh_neigh(now);
+	for (let mac, t in (c.game ? st : {})) {
+		if (now - t > GAME_KEEP)
+			continue;
+		keep[mac] = t;
+		let sid = 'omr_game_' + replace(mac, /:/g, ''), ip = null;
+		for (let a, m in neigh)
+			if (m == mac && index(a, ':') < 0) {
+				ip = a;
+				break;
+			}
+		// not a neighbour now: its rule stays as it is
+		ip ??= own[sid]?.src_ip;
+		delete own[sid];
+		if (!ip || u.get('dscp', sid, 'src_ip') == ip)
+			continue;
+		if (!u.get('dscp', sid)) {
+			u.set('dscp', sid, 'classify');
+			u.set('dscp', sid, 'direction', 'both');
+			u.set('dscp', sid, 'proto', 'all');
+			u.set('dscp', sid, 'class', 'cs4');
+			u.set('dscp', sid, 'comment', `Gaming device ${mac}`);
+		}
+		u.set('dscp', sid, 'src_ip', ip);
+		changed = true;
+	}
+	for (let sid in own) {
+		u.delete('dscp', sid);
+		changed = true;
+	}
+	mkdirp(LIVE_DIR);
+	writejson(path, keep);
+	if (changed) {
+		u.commit('dscp');
+		system('/etc/init.d/omr-dscp reload >/dev/null 2>&1');
+	}
+}
+
 function sample() {
 	let c = conf(), h = null, prev = null, prev_t = 0, last_save = time();
 	let flush = (db) => {
@@ -876,6 +954,7 @@ function sample() {
 			add_minute(h, l, devs);
 			flush(false);
 		}
+		games(c, now);
 		prev = cnt;
 		prev_t = now;
 		if (now - last_save >= c.save * 60) {
@@ -1004,6 +1083,8 @@ else if (cmd == 'save')
 	save(conf());
 else if (cmd == 'sample')
 	sample();
+else if (cmd == 'games')
+	games(conf(), time());
 else if (cmd == 'cron')
 	cron(conf());
 else if (cmd == 'report')

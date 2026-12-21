@@ -248,6 +248,9 @@ return view.extend({
 		o.datatype = 'range(1,120)';
 		o.placeholder = '13';
 
+		o = s.option(form.Flag, 'game_priority', _('Gaming priority'),
+			_('A device seen playing online games (nDPI category Game) gets the priority of a Gaming network (DSCP CS4) until it has not played for 7 days, through a rule in Network > DSCP.'));
+
 		o = s.option(form.ListValue, 'mail', _('Mail summary'),
 			_('Sent after midnight to the address of System > Mail settings.'));
 		o.value('none', _('None'));
