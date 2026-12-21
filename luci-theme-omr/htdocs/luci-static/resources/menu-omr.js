@@ -3,8 +3,14 @@
 'require ui';
 
 return baseclass.extend({
+	/* luci-app-omr-simple is optional: without it the whole menu shows */
 	__init__() {
-		ui.menu.load().then((tree) => this.render(tree));
+		ui.menu.load()
+			.then((tree) => L.require('omr-simple').then((simple) => {
+				this.simple = simple;
+				return simple.filter(tree, document.body.dataset);
+			}, () => tree))
+			.then((tree) => this.render(tree));
 	},
 
 	render(tree) {
@@ -12,6 +18,9 @@ return baseclass.extend({
 		let url = '';
 
 		this.renderModeMenu(tree);
+
+		if (this.simple)
+			this.simple.renderSwitch(document.querySelector('#modemenu'), document.body.dataset);
 
 		if (L.env.dispatchpath.length >= 3) {
 			for (let i = 0; i < 3 && node; i++) {
@@ -64,8 +73,11 @@ return baseclass.extend({
 		const ul = E('ul', { 'class': 'nav' });
 		const children = ui.menu.getChildren(tree);
 
+		const simpleView = (document.body.dataset.omrMode == 'simple');
+
 		children.forEach(child => {
 			const isActive = (L.env.dispatchpath[1] == child.name);
+			const isOpen = isActive || (simpleView && child.name == 'simple');
 			const pages = ui.menu.getChildren(child);
 			const li = E('li', {
 				'class': isActive ? 'active' : '',
@@ -96,14 +108,14 @@ return baseclass.extend({
 
 			li.classList.add('group');
 
-			if (isActive)
+			if (isOpen)
 				li.classList.add('open');
 
 			li.appendChild(E('a', {
 				'href': '#',
 				'class': 'group-toggle',
 				'role': 'button',
-				'aria-expanded': isActive ? 'true' : 'false',
+				'aria-expanded': isOpen ? 'true' : 'false',
 				'click': (ev) => this.handleGroupToggle(ev)
 			}, label.concat([ E('span', { 'class': 'chevron' }) ])));
 			li.appendChild(subnav);
