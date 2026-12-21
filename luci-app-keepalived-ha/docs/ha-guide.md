@@ -305,8 +305,12 @@ can also set the options with `uci` and then apply.
 
 ## Limitations
 
-- **Established connections do not survive a failover.** The NAT state
-  lives in the failed router's tunnel; new connections work immediately.
+- **Established connections do not survive a failover on a masqueraded
+  LAN**, the default. The NAT state lives in the failed router's tunnel;
+  new connections work immediately. On a routed LAN (MQVPN routed LAN),
+  conntrackd copies each router's connections to the others and the new
+  master of the first virtual IP keeps them. A move of the second virtual
+  IP in active/active does not.
 - **Inbound port forwards on the VPS** target one user's tunnel and need
   a VPS-side failover mechanism of their own. This package only handles
   the LAN side.
