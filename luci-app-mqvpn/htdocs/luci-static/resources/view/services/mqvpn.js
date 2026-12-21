@@ -171,6 +171,11 @@ return L.view.extend({
 		o.default = o.enabled;
 		o.rmempty = false;
 
+		o = s.option(form.Flag, 'routed_lan', _('Routed LAN'));
+		o.description = _('Send the LAN into the tunnel with its own addresses, masqueraded by the server instead of this router. The routers of a high availability pair can then share the LAN on the server. Needs a server that supports it.');
+		o.default = o.disabled;
+		o.rmempty = false;
+
 		o = s.option(form.DynamicList, 'dns', _('DNS servers'));
 		// mqvpn 0.22 refuses to start on a DNS entry that is not a bare address
 		o.datatype = 'ipaddr("nomask")';

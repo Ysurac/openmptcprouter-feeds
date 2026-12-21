@@ -511,6 +511,38 @@ _mqvpn_vps_reorder_rules() {
 	echo "$out"
 }
 
+# A routed LAN (mqvpn.interface.routed_lan) is the VPS's to route and to
+# masquerade. A VPS without /mqvpn_routed reports no mqvpn.routed.
+_set_mqvpn_routed_vps() {
+	local routed=false current cache result
+	[ "$(uci -q get mqvpn.settings.enable)" = "1" ] && [ "$(uci -q get mqvpn.interface.routed_lan)" = "1" ] && routed=true
+	[ -z "$vps_config" ] && vps_config=$(_get_json "config")
+	current="$(echo "$vps_config" | jsonfilter -q -e '@.mqvpn.routed')"
+	if [ -n "$current" ] && [ "$current" != "$routed" ]; then
+		cache="/tmp/.mqvpn-routed-push-${servername}"
+		if ! _vps_push_wait "$cache" "$routed"; then
+			result=$(_set_json "mqvpn_routed" '{"enabled": '$routed'}')
+			[ -n "$result" ] && _vps_push_done "$cache" "$routed" "$result"
+			case "$(_parse_result "$result")" in
+				done)
+					current="$routed"
+					_want_config
+					;;
+				conflict)
+					logger -t "OMR-VPS" "MQVPN routed LAN refused by ${servername}: the LAN overlaps another router's routed LAN"
+					;;
+			esac
+		fi
+	fi
+	# The router keeps masquerading its LAN until the VPS it uses routes it
+	_is_config_server "$servername" || return
+	[ "$current" = "true" ] && [ "$routed" = "true" ] && current=1 || current=0
+	[ "$(uci -q -P /var/state get mqvpn.interface.routed_vps || echo 0)" = "$current" ] && return
+	uci -q -P /var/state revert mqvpn.interface.routed_vps
+	uci -q -P /var/state set mqvpn.interface.routed_vps="$current"
+	/etc/init.d/mqvpn routed_lan >/dev/null 2>&1
+}
+
 _set_mqvpn_vps() {
 	local enabled port key scheduler cc fec_enable fec_scheme reinjection_control reinjection_mode
 	local current_port current_scheduler current_cc current_fec_enable current_fec_scheme
@@ -4979,6 +5011,7 @@ _config_service() {
 		[ -n "$(uci -q get openvpn.omr)" ] && [ -z "$(_set_openvpn_vps)" ] && error=1
 		[ -n "$(uci -q get mlvpn.general)" ] && [ -z "$(_set_mlvpn_vps)" ] && error=1
 		[ -n "$(uci -q get mqvpn.server)" ] && [ -z "$(_set_mqvpn_vps)" ] && error=1
+		[ -n "$(uci -q get mqvpn.server)" ] && _set_mqvpn_routed_vps
 		[ -n "$(uci -q get softethervpn.openmptcprouter)" ] && [ -z "$(_set_softethervpn_vps)" ] && error=1
 		_set_vps_firewall
 		[ -n "$(uci -q show network | grep wireguard)" ] && [ -z "$(_set_wireguard_vps)" ] && error=1

@@ -13,6 +13,9 @@ USE_PROCD=1
 
 CONF=/var/run/mqvpn.conf
 
+EXTRA_COMMANDS="routed_lan"
+EXTRA_HELP="	routed_lan	Apply the routed LAN nat rule (openmptcprouter-vps, once the VPS confirms)"
+
 # The key /etc/config/mqvpn shipped until it shipped none: identical on every
 # OMR router until openmptcprouter-vps overwrote it with the one the VPS API
 # reports, and still there on an upgraded router whose sync never completed.
@@ -26,7 +29,7 @@ generate_config() {
 	local enable address ip port server_address server_name insecure pinned_pubkey key user
 	local tun_name log_level mtu kill_switch reconnect reconnect_interval route_via_server no_routes
 	local status_interval
-	local path_mtu path_mtu_ok=1 pmtud
+	local path_mtu path_mtu_ok=1 pmtud routed_lan
 	local cipher
 	local control_port control_addr
 	local scheduler cc auto_wan reinjection_control reinjection_mode fec_enable fec_scheme sync_path_labels init_max_path_id
@@ -97,6 +100,7 @@ generate_config() {
 	config_get_bool no_routes interface no_routes 1
 	config_get path_mtu interface path_mtu ''
 	config_get_bool pmtud interface pmtud 0
+	config_get_bool routed_lan interface routed_lan 0
 
 	# mqvpn-path and the tracker hooks use it: empty is the default
 	config_get control_port control control_port '9091'
@@ -207,6 +211,8 @@ generate_config() {
 		echo "StatusInterval = $status_interval"
 		echo "RouteViaServer = $(_bool "$route_via_server")"
 		echo "NoRoutes = $(_bool "$no_routes")"
+		# only when set: a mqvpn without it refuses the key
+		[ "$routed_lan" = "1" ] && echo "RoutedLan = true"
 
 		if [ -n "$control_port" ]; then
 			echo ''
@@ -351,7 +357,74 @@ _drop_static_tun_mtu() {
 	return 0
 }
 
+# The LAN subnets of the lan zone, as openmptcprouter-vps sends them to /lan
+_lan_subnets() {
+	local intf addr mask
+	for intf in $(uci -q get firewall.zone_lan.network); do
+		mask="$(uci -q get "network.$intf.netmask")"
+		for addr in $(uci -q get "network.$intf.ipaddr"); do
+			case "$addr" in
+				*/*) ipcalc.sh "$addr" ;;
+				*) ipcalc.sh "$addr" "${mask:-255.255.255.0}" ;;
+			esac | awk -F= '$1 == "NETWORK" { n = $2 } $1 == "PREFIX" { p = $2 } END { if (n != "" && p != "") print n "/" p }'
+		done
+	done | sort -u
+}
+
+# RoutedLan: the LAN goes into the tunnel with its own addresses, the VPS
+# masquerades it and mqvpn sends a LAN address to the router that last sent
+# from it (the master of an HA pair). The vpn zone masquerades all it sends
+# out: a nat ACCEPT rule ahead of that keeps the LAN's addresses on $1.
+# shortcut: the LAN is read at mqvpn's start, a LAN change needs an mqvpn restart.
+_routed_lan_nat() {
+	local tun="$1" routed="$2" want="" have="" net n=0
+	[ "$routed" = "1" ] && want="$(_lan_subnets | tr '\n' ' ')"
+	# fw4 takes one src_ip per nat rule: one omr_mqvpn_routed_<n> per subnet
+	have="$(uci -q show firewall | sed -n "s/^firewall\.omr_mqvpn_routed_[0-9]*\.src_ip='\{0,1\}\([^']*\)'\{0,1\}$/\1/p" | sort -u | tr '\n' ' ')"
+	[ -n "$have" ] && have="$have|$(uci -q get firewall.omr_mqvpn_routed_0.device)"
+	[ "$have" = "${want:+$want|$tun}" ] && return 0
+	for net in $(uci -q show firewall | sed -n 's/^firewall\.\(omr_mqvpn_routed_[0-9]*\)=nat$/\1/p'); do
+		uci -q delete "firewall.$net"
+	done
+	for net in $want; do
+		uci -q batch <<-EOF
+			set firewall.omr_mqvpn_routed_$n=nat
+			set firewall.omr_mqvpn_routed_$n.name='MQVPN routed LAN'
+			set firewall.omr_mqvpn_routed_$n.family='ipv4'
+			set firewall.omr_mqvpn_routed_$n.proto='all'
+			set firewall.omr_mqvpn_routed_$n.src='vpn'
+			set firewall.omr_mqvpn_routed_$n.device='$tun'
+			set firewall.omr_mqvpn_routed_$n.src_ip='$net'
+			set firewall.omr_mqvpn_routed_$n.target='ACCEPT'
+		EOF
+		n=$((n + 1))
+	done
+	uci -q commit firewall
+	/etc/init.d/firewall reload >/dev/null 2>&1
+	return 0
+}
+
+# Off, the rule goes: another VPN of the vpn zone can use the same tun name.
+# On, only once the VPS routes the LAN (openmptcprouter-vps sets
+# routed_vps in /var/state from its /config): before that, or with a VPS
+# without routed LANs, the LAN's own addresses got nowhere back.
+_routed_lan_update() {
+	local enable routed_lan tun_name
+	config_load mqvpn
+	config_get_bool enable settings enable 0
+	config_get_bool routed_lan interface routed_lan 0
+	config_get tun_name interface tun_name 'mqvpn0'
+	[ "$enable" = "1" ] || routed_lan=0
+	[ "$(uci -q -P /var/state get mqvpn.interface.routed_vps)" = "1" ] || routed_lan=0
+	_routed_lan_nat "$tun_name" "$routed_lan"
+}
+
+routed_lan() {
+	_routed_lan_update
+}
+
 start_service() {
+	_routed_lan_update
 	config_load mqvpn
 
 	generate_config || return 1
@@ -373,6 +446,7 @@ start_service() {
 
 stop_service() {
 	rm -f "$CONF"
+	_routed_lan_update
 }
 
 service_triggers() {
