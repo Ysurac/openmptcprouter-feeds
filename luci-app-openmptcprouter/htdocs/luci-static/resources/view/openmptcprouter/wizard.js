@@ -7,6 +7,7 @@
 'require fs';
 'require ui';
 'require dom';
+'require openmptcprouter.payload as payload';
 
 var callFileExec = rpc.declare({
 	object: 'file', method: 'exec',
@@ -29,29 +30,6 @@ function validApiPin(val) {
 	return /^[A-Za-z0-9+\/]{43}=$/.test(pin) && pin !== API_PIN_EMPTY_SHA256;
 }
 
-var callOMRWizardAdd = rpc.declare({
-	object: 'openmptcprouter', method: 'wizardadd',
-	params: [
-		'interfaces', 'servers',
-		'delete_intfs', 'delete_servers',
-		'add_interface', 'add_interface_ifname',
-		'add_server_name',
-		'disableipv6', 'ula',
-		'default_vpn', 'default_proxy',
-		'encryption',
-		'shadowsocks_key', 'shadowsocks2022_key',
-		'glorytun_key', 'dsvpn_key',
-		'mqvpn_key', 'mqvpn_scheduler', 'mqvpn_port',
-		'mlvpn_password', 'softethervpn_password', 'ubond_password',
-		'v2ray_user', 'xray_user', 'xray_transport',
-		'v2rayudp', 'forceretrieve',
-		'mptcpovervpn_vpn', 'country', 'dns64',
-		'vxlan', 'vxlan_mode', 'vxlan_bridge_if',
-		'master'
-	],
-	expect: { '': {} }
-});
-
 /* The backend stores chacha20-ietf-poly1305 as "chacha20" (as the Lua wizard
  * did): read back as is, that matched no choice, the dropdown showed the
  * first one and a save sent "chacha20", which the backend took for "other". */
@@ -64,104 +42,16 @@ function encryptionChoice(value) {
 	return 'other';
 }
 
-function wizardAddOnce(payload) {
-	return callOMRWizardAdd(
-		payload.interfaces,
-		payload.servers,
-		payload.delete_intfs,
-		payload.delete_servers,
-		payload.add_interface,
-		payload.add_interface_ifname,
-		payload.add_server_name,
-		payload.disableipv6,
-		payload.ula,
-		payload.default_vpn,
-		payload.default_proxy,
-		payload.encryption,
-		payload.shadowsocks_key,
-		payload.shadowsocks2022_key,
-		payload.glorytun_key,
-		payload.dsvpn_key,
-		payload.mqvpn_key,
-		payload.mqvpn_scheduler,
-		payload.mqvpn_port,
-		payload.mlvpn_password,
-		payload.softethervpn_password,
-		payload.ubond_password,
-		payload.v2ray_user,
-		payload.xray_user,
-		payload.xray_transport,
-		payload.v2rayudp,
-		payload.forceretrieve,
-		payload.mptcpovervpn_vpn,
-		payload.country,
-		payload.dns64,
-		payload.vxlan,
-		payload.vxlan_mode,
-		payload.vxlan_bridge_if,
-		payload.master
-	);
-}
-
-/* "Object not found" means the openmptcprouter object is not on ubusd,
- * which is the case while rpcd restarts and walks its exec plugins. Retry
- * once when it is back, then report the real error. */
-function callOMRWizardAddCompat(payload) {
-	return wizardAddOnce(payload).catch(function(err) {
-		var msg = (err && (err.message || err.toString())) || '';
-		if (msg.indexOf('Object not found') === -1)
-			throw err;
-
-		return new Promise(function(resolve) {
-			window.setTimeout(resolve, 1500);
-		}).then(function() {
-			return wizardAddOnce(payload);
-		});
-	});
-}
-
 function fileExists(path) {
 	return callFileStat(path).then(function(s) {
 		return s && s.type === 'file';
 	}).catch(function() { return false; });
 }
 
-function splitDeviceAndVlan(device) {
-	var d = device || '';
-	if (!d || d.indexOf('/') !== -1)
-		return { ifname: d, vlan: '' };
-
-	var idx = d.lastIndexOf('.');
-	if (idx <= 0)
-		return { ifname: d, vlan: '' };
-
-	return {
-		ifname: d.substring(0, idx),
-		vlan: d.substring(idx + 1)
-	};
-}
-
-function uniqueValues(list) {
-	var seen = {};
-	return L.toArray(list).map(function(v) {
-		return String(v == null ? '' : v).trim();
-	}).filter(function(s) {
-		if (!s || seen[s])
-			return false;
-		seen[s] = true;
-		return true;
-	});
-}
-
-var excludeRe = /^(lo|6in4-omr6in4|mlvpn0|ifb|sit|gre|ip6|teql|erspan|tun|bond|vxlan|omrvxlan)/;
-
-/* What proto modemmanager takes as device: each modem's sysfs path
- * (modem.generic.device), as the Lua wizard listed them. Fixed command, so
- * the ACL can grant it as is: rpcd matches it with fnmatch(), so it must not
- * hold any of * ? [ */
-var MM_DEVICES_CMD = 'timeout 1 /usr/bin/mmcli -L 2>/dev/null | awk -F/ \'NF > 5 {print $6}\' | ' +
-	'while read m x; do timeout 1 /usr/bin/mmcli -m "$m" --output-keyvalue 2>/dev/null | ' +
-	'awk -F": " \'/^modem.generic.device /{print $2}\'; done';
+var uniqueValues = payload.uniqueValues;
+var ttlOf = payload.ttlOf;
+var excludeRe = payload.excludeRe;
+var MM_DEVICES_CMD = payload.MM_DEVICES_CMD;
 
 /* Adds the value each section has in uci to a ListValue's choices when it
  * is not one of them: a ListValue shows the first choice for a value it does
@@ -172,23 +62,6 @@ function addCurrentChoices(o, sids, get, label) {
 		if (v && (o.keylist || []).indexOf(String(v)) === -1)
 			o.value(v, label ? label(v) : null);
 	});
-}
-
-/* Force TTL: /etc/firewall.ttl sets a network device section's ttl on the
- * device that section names, so it is read from the section naming the
- * interface's device. A modem's sysfs path names no device: its value is on
- * a nameless <intf>_dev, where the backend keeps it. */
-function ttlOf(sid) {
-	var dev = uci.get('network', sid, 'device') || '';
-	var sec = null;
-	if (dev)
-		uci.sections('network', 'device', function(d) {
-			if (!sec && d.name === dev)
-				sec = d['.name'];
-		});
-	if (!sec && uci.get('network', sid + '_dev') && !uci.get('network', sid + '_dev', 'name'))
-		sec = sid + '_dev';
-	return sec ? (uci.get('network', sec, 'ttl') || '') : '';
 }
 
 /* ipaddr is a list once LuCI's interface page has saved it (one CIDR per
@@ -302,8 +175,9 @@ return view.extend({
 			}
 		});
 
-		var zoneLan = L.toArray(uci.get('firewall', 'zone_lan', 'network'));
-		var zoneWan = L.toArray(uci.get('firewall', 'zone_wan', 'network'));
+		var state = payload.snapshot();
+		var zoneLan = state.zoneLan;
+		var zoneWan = state.zoneWan;
 
 		/* Candidate interfaces the VXLAN tunnel can be bridged into (L2 mode):
 		 * any configured network interface, not just the LAN zone's, minus
@@ -315,21 +189,6 @@ return view.extend({
 			var name = sec['.name'];
 			if (name && !vxlanBridgeExcludeRe.test(name) && vxlanBridgeIfs.indexOf(name) === -1)
 				vxlanBridgeIfs.push(name);
-		});
-
-		/* Snapshot existing interfaces/servers so deletions done in the form
-		 * can be sent to the backend (nothing is staged via ubus uci anymore,
-		 * see #4316). */
-		var origIntfNames = [];
-		zoneLan.concat(zoneWan).forEach(function(i) {
-			if (uci.get('network', i) && origIntfNames.indexOf(i) === -1)
-				origIntfNames.push(i);
-		});
-		var origServerNames = [];
-		var origPins = {};
-		uci.sections('openmptcprouter', 'server', function(srv) {
-			origServerNames.push(srv['.name']);
-			origPins[srv['.name']] = srv.api_pin || '';
 		});
 
 		/* Force TTL lives in network.<intf>_dev, which a WAN added here does
@@ -356,150 +215,7 @@ return view.extend({
 		});
 
 		function buildWizardPayload() {
-			var allIntfs = {};
-			zoneLan.forEach(function(i) { allIntfs[i] = true; });
-			zoneWan.forEach(function(i) { allIntfs[i] = true; });
-
-			var interfaces = [];
-			Object.keys(allIntfs).forEach(function(intf) {
-				if (!uci.get('network', intf))
-					return;
-
-				var proto = uci.get('network', intf, 'proto') || 'static';
-				var typeintf = uci.get('network', intf, 'type') || '';
-				var device = uci.get('network', intf, 'device') || '';
-				var dev = splitDeviceAndVlan(device);
-
-				interfaces.push({
-					name: intf,
-					label: uci.get('network', intf, 'label') || '',
-					proto: proto,
-					type: typeintf,
-					masterintf: uci.get('network', intf, 'masterintf') || '',
-					ifname: dev.ifname,
-					vlan: dev.vlan,
-					device_ncm: proto === 'ncm' ? device : '',
-					device_qmi: proto === 'qmi' ? device : '',
-					device_modemmanager: proto === 'modemmanager' ? device : '',
-					ipaddr: uci.get('network', intf, 'ipaddr') || '',
-					ip6addr: uci.get('network', intf, 'ip6addr') || '',
-					netmask: uci.get('network', intf, 'netmask') || '',
-					gateway: uci.get('network', intf, 'gateway') || '',
-					ip6gw: uci.get('network', intf, 'ip6gw') || '',
-					ipv6: uci.get('openmptcprouter', intf, 'ipv6') ||
-						(proto === 'dhcp' ? '0' : (uci.get('network', intf, 'ipv6') || '0')),
-					apn: uci.get('network', intf, 'apn') || '',
-					pincode: uci.get('network', intf, 'pincode') || '',
-					delay: uci.get('network', intf, 'delay') || '',
-					username: uci.get('network', intf, 'username') || '',
-					password: uci.get('network', intf, 'password') || '',
-					auth: uci.get('network', intf, 'auth') || '',
-					mode: uci.get('network', intf, 'mode') || '',
-					sqmenabled: uci.get('sqm', intf, 'enabled') || '0',
-					sqmautorate: uci.get('sqm', intf, 'autorate') || '0',
-					qosenabled: uci.get('qos', intf, 'enabled') || '0',
-					/* a LAN has no multipath field: 'on' turned MPTCP on
-					 * for a LAN that had no value (the mptcp init takes
-					 * none as off) */
-					multipath: uci.get('network', intf, 'multipath') ||
-						(zoneLan.indexOf(intf) !== -1 ? 'off' : 'on'),
-					lan: zoneLan.indexOf(intf) !== -1 ? '1' : '0',
-					ttl: ttlValues.hasOwnProperty(intf) ? ttlValues[intf] : ttlOf(intf),
-					downloadspeed: uci.get('network', intf, 'downloadspeed') || '0',
-					uploadspeed: uci.get('network', intf, 'uploadspeed') || '0',
-					testspeed: uci.get('openmptcprouter', intf, 'testspeed') || '0',
-					multipathvpn: uci.get('openmptcprouter', intf, 'multipathvpn') || '0'
-				});
-			});
-
-			var servers = [];
-			var master = '';
-			uci.sections('openmptcprouter', 'server', function(srv) {
-				var sid = srv['.name'];
-				var ips = uniqueValues(uci.get('openmptcprouter', sid, 'ip'));
-				var password = uci.get('openmptcprouter', sid, 'password') || '';
-
-				/* Skip a section that was added client-side (the empty "vps"
-				 * placeholder below, or "Add a new server" clicked and left
-				 * alone) and still has neither an address nor a key: sending
-				 * it would persist an addressless server, which the backend
-				 * then has to treat as "a VPS is configured". After deleting
-				 * the last real VPS that made the next save start the VPN and
-				 * the proxy right back up. Sections that already exist in uci
-				 * are always sent, so emptying a real server still updates it. */
-				if (!ips.length && password === '' &&
-				    origServerNames.indexOf(sid) === -1)
-					return;
-
-				if (!master && (uci.get('openmptcprouter', sid, 'master') === '1'))
-					master = sid;
-
-				var server = {
-					name: sid,
-					ips: ips,
-					password: password,
-					username: uci.get('openmptcprouter', sid, 'username') || 'openmptcprouter',
-					disabled: uci.get('openmptcprouter', sid, 'disabled') || '0'
-				};
-				/* Only a pin the user typed in or emptied: the router learns
-				 * one in the background, often after this page loaded, and
-				 * sending the empty load-time value made the backend forget
-				 * it. Left out, the backend keeps whatever it has. */
-				var pin = uci.get('openmptcprouter', sid, 'api_pin') || '';
-				if (pin !== (origPins[sid] || ''))
-					server.api_pin = pin;
-				servers.push(server);
-			});
-
-			if (!master && servers.length)
-				master = servers[0].name;
-
-			var delIntfs = origIntfNames.filter(function(n) {
-				return !uci.get('network', n);
-			});
-			var delServers = origServerNames.filter(function(n) {
-				return !uci.get('openmptcprouter', n);
-			});
-
-			return {
-				interfaces: JSON.stringify(interfaces),
-				servers: JSON.stringify(servers),
-				delete_intfs: JSON.stringify(delIntfs),
-				delete_servers: JSON.stringify(delServers),
-				add_interface: '',
-				add_interface_ifname: '',
-				add_server_name: '',
-				disableipv6: uci.get('openmptcprouter', 'settings', 'disable_ipv6') || '1',
-				ula: uci.get('network', 'globals', 'ula_prefix') || '',
-				default_vpn: uci.get('openmptcprouter', 'settings', 'vpn') || 'mqvpn',
-				default_proxy: uci.get('openmptcprouter', 'settings', 'proxy') || '',
-				encryption: (function(enc) {
-					return enc === 'chacha20' ? 'chacha20-ietf-poly1305' : enc;
-				})(uci.get('openmptcprouter', 'settings', 'encryption') || (has.aes ? 'aes-256-gcm' : 'chacha20-ietf-poly1305')),
-				shadowsocks_key: uci.get('shadowsocks-libev', 'sss0', 'key') || '',
-				shadowsocks2022_key: uci.get('shadowsocks-rust', 'sss0', 'password') || '',
-				glorytun_key: uci.get('glorytun', 'vpn', 'key') || '',
-				dsvpn_key: uci.get('dsvpn', 'vpn', 'key') || '',
-				mqvpn_key: uci.get('mqvpn', 'auth', 'key') || '',
-				mqvpn_scheduler: uci.get('mqvpn', 'multipath', 'scheduler') || '',
-				mqvpn_port: uci.get('mqvpn', 'server', 'port') || '',
-				mlvpn_password: uci.get('mlvpn', 'general', 'password') || '',
-				softethervpn_password: uci.get('softethervpn', 'openmptcprouter', 'password') || '',
-				ubond_password: uci.get('ubond', 'general', 'password') || '',
-				v2ray_user: uci.get('v2ray', 'omrout', 's_vmess_user_id') || '',
-				xray_user: uci.get('xray', 'omrout', 's_vmess_user_id') || '',
-				xray_transport: uci.get('xray', 'omrout', 'ss_network') || 'tcp',
-				v2rayudp: (uci.get('v2ray', 'main_transparent_proxy', 'redirect_udp') === '1' ||
-					uci.get('xray', 'main_transparent_proxy', 'redirect_udp') === '1') ? '1' : '0',
-				forceretrieve: uci.get('openmptcprouter', 'settings', 'forceretrieve') === '1' ? '1' : '',
-				mptcpovervpn_vpn: uci.get('openmptcprouter', 'settings', 'mptcpovervpn') || 'wireguard',
-				country: uci.get('openmptcprouter', 'settings', 'country') || 'world',
-				dns64: uci.get('openmptcprouter', 'settings', 'dns64') || '0',
-				vxlan: uci.get('openmptcprouter', 'settings', 'vxlan') || '0',
-				vxlan_mode: uci.get('openmptcprouter', 'settings', 'vxlan_mode') || 'l3',
-				vxlan_bridge_if: uci.get('openmptcprouter', 'settings', 'vxlan_bridge_if') || 'lan',
-				master: master
-			};
+			return payload.build(state, ttlValues, has.aes);
 		}
 
 		/* First-run convenience: show one empty server form when none is
@@ -511,23 +227,7 @@ return view.extend({
 		uci.sections('openmptcprouter', 'server', function() { srvCount++; });
 		if (srvCount === 0) uci.add('openmptcprouter', 'server', 'vps');
 
-		/* Country and DNS64 act on omr-tracker and unbound: show what is in
-		 * effect there, not the wizard's own copy, which a change on the
-		 * OMR-Tracker or unbound page leaves behind (the backend compares
-		 * with the same values). Set client-side only, like the server
-		 * above: an untouched field then sends what is in effect, and
-		 * nothing is pushed. */
-		var effCountry = uci.get('omr-tracker', 'defaults') ?
-			(uci.get('omr-tracker', 'defaults', 'country') || 'world') :
-			(uci.get('openmptcprouter', 'settings', 'country') || 'world');
-		if (effCountry !== (uci.get('openmptcprouter', 'settings', 'country') || 'world'))
-			uci.set('openmptcprouter', 'settings', 'country', effCountry);
-		var isOn = function(v) { return ['1', 'true', 'yes', 'on'].indexOf(String(v)) !== -1; };
-		var effDns64 = isOn(uci.get('unbound', 'ub_main') ?
-			uci.get('unbound', 'ub_main', 'dns64') :
-			uci.get('openmptcprouter', 'settings', 'dns64')) ? '1' : '0';
-		if (effDns64 !== (isOn(uci.get('openmptcprouter', 'settings', 'dns64')) ? '1' : '0'))
-			uci.set('openmptcprouter', 'settings', 'dns64', effDns64);
+		payload.useEffectiveValues();
 
 		var m, s, o;
 		m = new form.Map('openmptcprouter');
@@ -1419,7 +1119,7 @@ return view.extend({
 			m.checkDepends();
 			return m.parse()
 				.then(function() {
-					return callOMRWizardAddCompat(buildWizardPayload());
+					return payload.send(buildWizardPayload());
 				})
 				.then(function(res) {
 					/* A refused call (an API pin that is no pin) changed
