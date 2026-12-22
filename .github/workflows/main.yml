@@ -107,7 +107,12 @@ jobs:
         OMR_PORT: ${{ secrets.OMR_PORT }}
         # Per package logs, uploaded when the build fails
         OMR_LOG: 'yes'
+        # Public half of the firmware signing key: build.sh puts
+        # key-build.pub in the image, the signing step after the build
+        # needs it too
+        OMR_USIGN_PUBKEY: ${{ secrets.OMR_USIGN_PUBKEY }}
       run: |
+        [ -z "$OMR_USIGN_PUBKEY" ] || printf '%s\n' "$OMR_USIGN_PUBKEY" > key-build.pub
         ONLY_GET_REPO=yes sh build.sh
         ONLY_PREPARE=yes sh build.sh
         make -C "$OMR_TARGET/$OMR_KERNEL/source" defconfig
@@ -256,6 +261,23 @@ jobs:
           done < "$sums" > "$sums.new"
           mv "$sums.new" "$sums"
         done
+    - name: Sign images with the OMR usign key
+      working-directory: ../../omr
+      env:
+        OMR_TARGET: ${{ matrix.OMR_TARGET }}
+        OMR_KERNEL: ${{ matrix.OMR_KERNEL }}
+        OMR_USIGN_PRIVKEY: ${{ secrets.OMR_USIGN_PRIVKEY }}
+      run: |
+        # As for the apk key, the private key only exists in this step, after
+        # the build: sign.sh embeds the signature in the sysupgrade images,
+        # where sysupgrade checks it against the key-build.pub of the
+        # running image
+        [ -n "$OMR_USIGN_PRIVKEY" ] && [ -s key-build.pub ] || exit 0
+        KEYDIR="$(mktemp -d "$RUNNER_TEMP/usign.XXXXXX")"
+        trap 'rm -rf "$KEYDIR"' EXIT
+        ( umask 077; printf '%s\n' "$OMR_USIGN_PRIVKEY" > "$KEYDIR/key-build" )
+        cp key-build.pub "$KEYDIR/key-build.pub"
+        sh sign.sh "$KEYDIR/key-build" "$OMR_TARGET/$OMR_KERNEL"
     - if: startsWith(github.ref, 'refs/tags/')
       name: Deploy - Create directory
       uses: ysurac/ssh-action@5a841de87115730aff750ac127773e3b2b3f56dd # master as of 2026-10-12
