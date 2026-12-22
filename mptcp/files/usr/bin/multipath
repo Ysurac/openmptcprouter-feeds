@@ -189,7 +189,7 @@ case $1 in
         echo "show MPTCP info: -m"
         if [ -f /proc/sys/net/mptcp/enabled ]; then
 		echo "verify MPTCP interface: -v device"
-		echo "check the endpoint id of an interface: -i device id"
+		echo "check the endpoint id and addresses of an interface: -i device id"
         fi
         echo
         echo "Flag on the device, to enable/disable MPTCP for this interface. The backup-flag"
@@ -285,7 +285,19 @@ case $1 in
 	# although no other endpoint holds it, so that recreating it gives that
 	# id back. An endpoint that kept an old id is never fixed by the mode
 	# checks of the callers, and it blocks the WAN that now has this id.
+	# Exit 1 too when an endpoint of the device has an address the device no
+	# longer holds: after a new address without a link loss, the endpoint kept
+	# the old one, the mode checks saw nothing wrong and the WAN got no subflow.
 	[ -f /proc/sys/net/mptcp/enabled ] || exit 0
+	if [ -f /usr/bin/jsonfilter ]; then
+		IP=$(ip -j a show "$2" scope global | jsonfilter -e '@[0].addr_info[*].local')
+	elif [ -f /usr/bin/jq ]; then
+		IP=$(ip -j a show "$2" scope global | jq -r '.[0].addr_info[].local')
+	fi
+	# Without an address "multipath on" can't add one: left to the callers
+	[ -n "$IP" ] && ip mptcp endpoint show | awk -v dev="$2" -v ips=" $(echo $IP) " '
+		{ for (i = 2; i < NF; i++) if ($i == "dev" && $(i + 1) == dev && index(ips, " " $1 " ") == 0) stale = 1 }
+		END { exit !stale }' && exit 1
 	case "$3" in
 		''|*[!0-9]*) exit 0 ;;
 	esac
