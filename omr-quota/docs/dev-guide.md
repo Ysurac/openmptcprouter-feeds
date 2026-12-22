@@ -27,7 +27,7 @@ Two kinds of quota, both handled by the same daemon:
 ## Config schema (`omr-quota.<section>`)
 
 The package ships `wan1`, `wan2` and the `global1` example. On a platform
-whose WANs are not called `wanN` -- provisioned by steer-cloud-init, or
+whose WANs are not called `wanN` -- provisioned by cloud-init, or
 flashed over a config that carries its own layout --
 `openmptcprouter/files/etc/uci-defaults/9250-omr-wan-names` renames those
 sections onto the WANs the box really has (master first) and, since it can

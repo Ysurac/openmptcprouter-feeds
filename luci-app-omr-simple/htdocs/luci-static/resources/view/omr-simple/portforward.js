@@ -48,7 +48,7 @@ return view.extend({
 		return Promise.all([
 			L.resolveDefault(callHostHints(), {}),
 			uci.load('openmptcprouter'),
-			/* Not installed on every router (STEER has neither) */
+			/* Not installed on every router */
 			L.resolveDefault(uci.load('xray')),
 			L.resolveDefault(uci.load('v2ray'))
 		]);

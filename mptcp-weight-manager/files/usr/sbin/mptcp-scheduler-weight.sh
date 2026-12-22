@@ -1,6 +1,6 @@
 #!/bin/sh
 # MPTCP Burst Weight Scheduler Manager
-# (c) Yannick Chabanois for Stellar
+# (c) Yannick Chabanois
 #
 # Manages the pinned BPF maps used by the bpf_weight/bpf_weight_rr
 # schedulers: maps either a local WAN endpoint IP (router-side, each WAN
