@@ -217,6 +217,35 @@ _vps_watchdog() {
 	fi
 }
 
+set_get_config() {
+	local server=$1
+	[ -n "$server" ] && uci -q set openmptcprouter.${server}.get_config=1
+}
+
+# mqvpn does not reconnect to a server whose key is not the pinned one: it
+# exits, and a restart with the same pin fails the same way. Restarted each
+# minute, it kept failing for as long as the old pin stayed (6 tries a minute
+# with procd's respawns, which also flooded the log). The new pin only comes
+# with a config pull from the VPS, which restarts mqvpn itself. Prints the
+# key the server showed when the last exit of mqvpn was such a rejection and
+# the configured pin still does not accept it.
+_mqvpn_pin_rejected() {
+	local _l _key
+	_l="$(logread 2>/dev/null | grep -E "mqvpn.*(does not match PinnedPubkey|exiting:)" | tail -n 2)"
+	case "$_l" in
+		*"does not match PinnedPubkey"*"exiting:"*) ;;
+		*) return 1 ;;
+	esac
+	_key="${_l#*server sha256//}"
+	_key="${_key%%)*}"
+	# "(no certificate)", or a line cut short
+	case "$_key" in ""|*[!A-Za-z0-9+/=]*) _key="none" ;; esac
+	case " $(uci -q get mqvpn.server.pinned_pubkey | sed 's#sha256//##g' | tr ';' ' ') " in
+		*" $_key "*) return 1 ;;
+	esac
+	printf '%s\n' "$_key"
+}
+
 if [ -n "$(printf '%s\n' "$_omr_snapshot" | awk -F= '/password/ { gsub("\047","",$2);print $2 }')" ]; then
 	# If a service is down, force restart it
 	omr_schedule_vpn_setting="$(uci -q get openmptcprouter.settings.vpn)"
@@ -310,7 +339,21 @@ if [ -n "$(printf '%s\n' "$_omr_snapshot" | awk -F= '/password/ { gsub("\047",""
 		mqvpn_last_restart="$(cat /tmp/omr-mqvpn-last-restart 2>/dev/null)"
 		[ -z "$mqvpn_last_restart" ] && mqvpn_last_restart=0
 		mqvpn_now="$(date +%s)"
-		if [ "$((mqvpn_now - mqvpn_last_restart))" -ge 60 ]; then
+		if mqvpn_key="$(_mqvpn_pin_rejected)"; then
+			# get_config stays set until a pull gets through, and _vps_watchdog
+			# below retries it with its back-off. Asked again only for a new key
+			# or after an hour: a pull that brought the same pin would otherwise
+			# log in to the VPS every minute.
+			mqvpn_asked_key="" mqvpn_asked=""
+			read -r mqvpn_asked_key mqvpn_asked 2>/dev/null < /tmp/omr-mqvpn-pin-asked
+			if [ "$mqvpn_asked_key" != "$mqvpn_key" ] || [ $((mqvpn_now - ${mqvpn_asked:-0})) -ge 3600 ]; then
+				_log "MQVPN refused the server key sha256//${mqvpn_key}, not the pinned one: get the config from the server instead of restarting it..."
+				echo "$mqvpn_key $mqvpn_now" > /tmp/omr-mqvpn-pin-asked
+				config_load openmptcprouter
+				config_foreach set_get_config server
+				[ -n "$(uci -q changes openmptcprouter)" ] && uci -q commit openmptcprouter
+			fi
+		elif [ "$((mqvpn_now - mqvpn_last_restart))" -ge 60 ]; then
 			_log "Can't find MQVPN, restart it..."
 			echo "$mqvpn_now" > /tmp/omr-mqvpn-last-restart
 			/etc/init.d/mqvpn restart >/dev/null 2>&1
@@ -372,11 +415,6 @@ if [ -n "$(printf '%s\n' "$_omr_snapshot" | awk -F= '/password/ { gsub("\047",""
 		_log "Can't find omr-tracker-xray, start it (procd keeps running trackers)..."
 		/etc/init.d/omr-tracker start >/dev/null 2>&1
 	fi
-
-	set_get_config() {
-		local server=$1
-		[ -n "$server" ] && uci -q set openmptcprouter.${server}.get_config=1
-	}
 
 	if ([ -f /etc/init.d/shadowsocks-libev ] && [ "$(uci -q get shadowsocks-libev.sss0.disabled)" != "1" ] && [ "$(uci -q get shadowsocks-libev.sss0.key)" = "" ] && _ss_server_configured shadowsocks-libev sss0) || ([ -f /etc/init.d/shadowsocks-rust ] && [ "$(uci -q get shadowsocks-rust.sss0.disabled)" != "1" ] && [ "$(uci -q get shadowsocks-rust.sss0.password)" = "" ] && _ss_server_configured shadowsocks-rust sss0); then
 		config_load openmptcprouter
