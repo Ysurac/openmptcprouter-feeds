@@ -543,6 +543,185 @@ _set_mqvpn_routed_vps() {
 	/etc/init.d/mqvpn routed_lan >/dev/null 2>&1
 }
 
+# The public prefixes the VPS routes to this router (omr_bgp's /bgp/prefix),
+# on the device openmptcprouter.settings.bgp_prefix_device: a port, VLAN or
+# bridge of its own, whose hosts get their own public addresses (DHCP, and
+# SLAAC/DHCPv6 in IPv6), with no NAT and through the VPN only. Nothing is set
+# up without that option: an upgrade must not put hosts on the Internet.
+# Written again only when a prefix or the device changes
+# (network.omrpub.bgp_prefix): the user's changes to the sections stay.
+# shortcut: the proxies skip this device as it is not in ss_rules.ifnames; with
+# restrict_to_lan off they take its TCP, add the prefix to src_ips_bypass then.
+_set_bgp_prefix() {
+	local dev p4="" p6="" gw4 plen want have table4 table6 dnsmasq section
+	dev="$(uci -q get openmptcprouter.settings.bgp_prefix_device)"
+	# announced and routed by the VPS with an MQVPN session only
+	if [ -n "$dev" ] && [ "$(uci -q get mqvpn.settings.enable)" = "1" ]; then
+		p4="$(echo "$vps_config" | jsonfilter -q -e '@.bgp_prefix.ipv4')"
+		p6="$(echo "$vps_config" | jsonfilter -q -e '@.bgp_prefix.ipv6')"
+	fi
+	# They go in a uci batch: nothing but a prefix of the sizes omr_bgp gives
+	case "$p4" in
+		*[!0-9./]*|*/*/*) p4="" ;;
+		*.*.*.*/2[4-9]|*.*.*.*/30) ;;
+		*) p4="" ;;
+	esac
+	case "$p6" in
+		*[!0-9a-f:/]*|*/*/*) p6="" ;;
+		*::/4[89]|*::/5[0-9]|*::/6[0-4]) ;;
+		*) p6="" ;;
+	esac
+	[ "$(uci -q get openmptcprouter.settings.disable_ipv6)" = "1" ] && p6=""
+	[ "$(uci -q get openmptcprouter.settings.disable_6in4)" = "1" ] && p6=""
+	want="${p4:+$p4 }${p6:+$p6 }"
+	[ -n "$want" ] && want="$want$dev"
+	have="$(uci -q get network.omrpub.bgp_prefix)"
+	[ "$want" = "$have" ] && return
+	# In use by another interface (the LAN's, a WAN's): its zone and its
+	# hosts would become this one's
+	if [ -n "$want" ] && uci -q show network | grep -E '\.(device|ifname|ports)=' | grep -v '^network\.omrpub\.' | grep -qF "'$dev'"; then
+		logger -t "OMR-VPS" "Public prefix not set up: $dev (bgp_prefix_device) is the device of another interface"
+		want=""
+		[ -z "$have" ] && return
+	fi
+	dnsmasq="$(uci -q show dhcp | sed -n 's/^dhcp\.\([^.]*\)=dnsmasq$/\1/p' | head -n 1)"
+	omr_uci_lock
+	for section in network.omrpub network.omrpub_un4 network.omrpub_vpn4 network.omrpub_no4 \
+		network.omrpub_to6 network.omrpub_un6 network.omrpub_vpn6 network.omrpub_no6 \
+		dhcp.omrpub openmptcprouter.omrpub \
+		firewall.omrpub firewall.omrpub_vpn firewall.omrpub_nat firewall.omrpub_dhcp firewall.omrpub_dns firewall.omrpub_icmp6; do
+		uci -q delete "$section"
+	done
+	uci -q del_list "dhcp.$dnsmasq.interface=omrpub"
+	if [ -n "$want" ]; then
+		# The LAN's tables, as the mptcp init sets them for such an interface:
+		# set by it later, they moved its routes at the next ifup. ipv6: already
+		# set, omr-6in4 leaves the interface as it is (it gave it a private
+		# IPv6 range too).
+		table4="$(uci -q get network.omrvpn.ip4table)"
+		table6="$(uci -q get network.omr6in4.ip6table)"
+		uci -q batch <<-EOF >/dev/null
+			set network.omrpub=interface
+			set network.omrpub.proto='static'
+			set network.omrpub.device='$dev'
+			set network.omrpub.multipath='off'
+			set network.omrpub.metric='9999'
+			set network.omrpub.ip4table='9999'
+			set network.omrpub.ip6table='69999'
+			set network.omrpub.ipv6='1'
+			set network.omrpub.bgp_prefix='$want'
+			set dhcp.omrpub=dhcp
+			set dhcp.omrpub.interface='omrpub'
+			set firewall.omrpub=zone
+			set firewall.omrpub.name='omrpub'
+			add_list firewall.omrpub.network='omrpub'
+			set firewall.omrpub.input='REJECT'
+			set firewall.omrpub.output='ACCEPT'
+			set firewall.omrpub.forward='REJECT'
+			set firewall.omrpub_vpn=forwarding
+			set firewall.omrpub_vpn.src='omrpub'
+			set firewall.omrpub_vpn.dest='vpn'
+			set firewall.omrpub_dhcp=rule
+			set firewall.omrpub_dhcp.name='Allow-omrpub-DHCP'
+			set firewall.omrpub_dhcp.src='omrpub'
+			set firewall.omrpub_dhcp.proto='udp'
+			set firewall.omrpub_dhcp.dest_port='67 547'
+			set firewall.omrpub_dhcp.target='ACCEPT'
+			set firewall.omrpub_dns=rule
+			set firewall.omrpub_dns.name='Allow-omrpub-DNS'
+			set firewall.omrpub_dns.src='omrpub'
+			set firewall.omrpub_dns.proto='tcp udp'
+			set firewall.omrpub_dns.dest_port='53'
+			set firewall.omrpub_dns.target='ACCEPT'
+			set firewall.omrpub_icmp6=rule
+			set firewall.omrpub_icmp6.name='Allow-omrpub-ICMPv6'
+			set firewall.omrpub_icmp6.src='omrpub'
+			set firewall.omrpub_icmp6.family='ipv6'
+			set firewall.omrpub_icmp6.proto='icmp'
+			add_list firewall.omrpub_icmp6.icmp_type='router-solicitation'
+			add_list firewall.omrpub_icmp6.icmp_type='neighbour-solicitation'
+			add_list firewall.omrpub_icmp6.icmp_type='neighbour-advertisement'
+			set firewall.omrpub_icmp6.target='ACCEPT'
+		EOF
+		# a list left empty listens everywhere
+		[ -n "$dnsmasq" ] && [ -n "$(uci -q get "dhcp.$dnsmasq.interface")" ] && uci -q add_list "dhcp.$dnsmasq.interface=omrpub"
+	fi
+	# The rules, after the LAN's table (100) in IPv4. To the prefix: nowhere
+	# else than its interface, or with that one down, what the VPS sends to
+	# the prefix went back to it, in a loop. From it: through the VPN, and
+	# nowhere without it (a WAN would drop these sources).
+	if [ -n "$want" ] && [ -n "$p4" ]; then
+		plen="${p4#*/}"
+		gw4="${p4%/*}"
+		gw4="${gw4%.*}.$((${gw4##*.} + 1))"
+		uci -q batch <<-EOF >/dev/null
+			set network.omrpub.ipaddr='$gw4/$plen'
+			set network.omrpub_un4=rule
+			set network.omrpub_un4.dest='$p4'
+			set network.omrpub_un4.action='unreachable'
+			set network.omrpub_un4.priority='101'
+			set network.omrpub_vpn4=rule
+			set network.omrpub_vpn4.src='$p4'
+			set network.omrpub_vpn4.lookup='${table4:-1500}'
+			set network.omrpub_vpn4.priority='102'
+			set network.omrpub_no4=rule
+			set network.omrpub_no4.src='$p4'
+			set network.omrpub_no4.action='unreachable'
+			set network.omrpub_no4.priority='103'
+			set dhcp.omrpub.dhcpv4='server'
+			set dhcp.omrpub.start='2'
+			set dhcp.omrpub.limit='$(((1 << (32 - plen)) - 3))'
+			set dhcp.omrpub.leasetime='12h'
+			set firewall.omrpub_nat=nat
+			set firewall.omrpub_nat.name='Public prefix'
+			set firewall.omrpub_nat.family='ipv4'
+			set firewall.omrpub_nat.proto='all'
+			set firewall.omrpub_nat.src='vpn'
+			set firewall.omrpub_nat.src_ip='$p4'
+			set firewall.omrpub_nat.target='ACCEPT'
+		EOF
+	fi
+	# The first /64 of the prefix. The LAN's table has no rule of its own in
+	# IPv6: looked up here for the prefix.
+	if [ -n "$want" ] && [ -n "$p6" ]; then
+		uci -q batch <<-EOF >/dev/null
+			add_list network.omrpub.ip6addr='${p6%/*}1/64'
+			set network.omrpub_to6=rule6
+			set network.omrpub_to6.dest='$p6'
+			set network.omrpub_to6.lookup='69999'
+			set network.omrpub_to6.priority='100'
+			set network.omrpub_un6=rule6
+			set network.omrpub_un6.dest='$p6'
+			set network.omrpub_un6.action='unreachable'
+			set network.omrpub_un6.priority='101'
+			set network.omrpub_vpn6=rule6
+			set network.omrpub_vpn6.src='$p6'
+			set network.omrpub_vpn6.lookup='${table6:-61201}'
+			set network.omrpub_vpn6.priority='102'
+			set network.omrpub_no6=rule6
+			set network.omrpub_no6.src='$p6'
+			set network.omrpub_no6.action='unreachable'
+			set network.omrpub_no6.priority='103'
+			set dhcp.omrpub.ra='server'
+			set dhcp.omrpub.dhcpv6='server'
+		EOF
+	fi
+	uci -q batch <<-EOF >/dev/null
+		commit network
+		commit dhcp
+		commit firewall
+	EOF
+	omr_uci_unlock
+	logger -t "OMR-VPS" "Public prefix of ${servername}: ${want:-removed}"
+	ubus call network reload >/dev/null 2>&1
+	"$FIREWALL_INIT" reload >/dev/null 2>&1
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+	# omr-6in4 keeps it stopped with IPv6 off
+	[ "$(uci -q get openmptcprouter.settings.disable_ipv6)" = "1" ] || /etc/init.d/odhcpd restart >/dev/null 2>&1
+	# RoutedLan (its init reads network.omrpub): restarted only if that changes
+	/etc/init.d/mqvpn reload >/dev/null 2>&1
+}
+
 _set_mqvpn_vps() {
 	local enabled port key scheduler cc fec_enable fec_scheme reinjection_control reinjection_mode
 	local current_port current_scheduler current_cc current_fec_enable current_fec_scheme
@@ -3219,7 +3398,7 @@ _fw4_vpn_dnat_any_daddr() {
 }
 
 _vps_firewall_redirect_port() {
-	local src proto src_dport section sectype family_override
+	local src dest proto src_dport section sectype family_override
 	section=$1
 	family_override=$2
 	# The rules for what reaches the router itself through the tunnel (the
@@ -3268,6 +3447,10 @@ _vps_firewall_redirect_port() {
 	config_get dmz $1 dmz "0"
 	config_get sectype $1 TYPE
 	config_get target $1 target ""
+	# To a host of the public prefix: the VPS routes it here without a
+	# redirect, and opened there, the port was the VPS's own
+	config_get dest $1 dest
+	[ "$sectype" = "rule" ] && [ "$dest" = "omrpub" ] && return
 	if [ -z "$target" ]; then
 		# Mirror fw4: a redirect without an explicit target is a DNAT, while
 		# a rule without target has no verdict at all (fw4 renders a bare
@@ -5037,6 +5220,7 @@ _config_service() {
 	_is_config_server "$servername" && {
 		[ "$user_permission" != "ro" ] && _set_vxlan_vps
 		_get_vxlan
+		_set_bgp_prefix
 		_get_xray_reverse_key
 		[ "$(echo "$vps_config" | jsonfilter -q -e '@.pihole.state')" != "true" ] && _pihole_dnsmasq_off
 	}
