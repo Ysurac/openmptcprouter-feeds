@@ -528,6 +528,7 @@ _ping() {
 		_apply_ping_metrics "$localip"
 		return 0
 	fi
+	[ "$PING_LOSS" = "100" ] && [ "$localip" = "yes" ] && _probe_lost=1
 	return 1
 }
 
@@ -563,6 +564,7 @@ _httping() {
 		_apply_httping_metrics "$localip"
 		return 0
 	fi
+	[ "$HTTPING_LOSS" = "100" ] && [ "$localip" = "yes" ] && _probe_lost=1
 	return 1
 }
 
@@ -743,6 +745,7 @@ while true; do
 	OMR_TRACKER_STATUS_MSG=""
 	OMR_TRACKER_LATENCY=
 	OMR_TRACKER_LOSS=
+	_probe_lost=""
 	OMR_TRACKER_JITTER=
 	OMR_TRACKER_RTT_MIN=
 	OMR_TRACKER_RTT_MAX=
@@ -1288,6 +1291,12 @@ while true; do
 		else
 			OMR_TRACKER_STATUS_MSG="$OMR_TRACKER_STATUS_MSG and $OMR_TRACKER_TYPE from $OMR_TRACKER_DEVICE_IP6 error ($OMR_TRACKER_LIST_HOSTS6)"
 		fi
+	fi
+	# Every probe was lost: 100 for the hooks, where an empty loss means not
+	# measured (no cable). Only on a failed link: with a VPS that drops pings
+	# and a host that answers, the quality gate would take a working WAN down
+	if [ "$OMR_TRACKER_STATUS" = "ERROR" ] && [ -n "$_probe_lost" ] && [ -z "$OMR_TRACKER_LOSS" ]; then
+		OMR_TRACKER_LOSS=100
 	fi
 	if [ "$OMR_TRACKER_CHECK_QUALITY" = "1" ]; then
 		_read_congestion
