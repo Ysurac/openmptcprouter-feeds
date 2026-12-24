@@ -287,17 +287,20 @@ jobs:
           SOURCE_TAG: ${{ steps.branch_name.outputs.SOURCE_TAG }}
       with:
         command: |
-          mkdir -p deploy/release/${{env.SOURCE_TAG}}/${{matrix.OMR_KERNEL}}/${{matrix.OMR_TARGET}}
+          # <tag>-<kernel> is the version build.sh gives the image: routers
+          # build their package URLs from it (uci-defaults 2093-opkg)
+          mkdir -p deploy/release/${{env.SOURCE_TAG}}-${{matrix.OMR_KERNEL}}/${{matrix.OMR_TARGET}}
           for d in ${{ matrix.OMR_LINKS }}; do
-            [ -L "deploy/release/${{env.SOURCE_TAG}}/${{matrix.OMR_KERNEL}}/$d" ] || rm -rf "deploy/release/${{env.SOURCE_TAG}}/${{matrix.OMR_KERNEL}}/$d"
-            ln -sfn "${{matrix.OMR_TARGET}}" "deploy/release/${{env.SOURCE_TAG}}/${{matrix.OMR_KERNEL}}/$d"
+            [ -L "deploy/release/${{env.SOURCE_TAG}}-${{matrix.OMR_KERNEL}}/$d" ] || rm -rf "deploy/release/${{env.SOURCE_TAG}}-${{matrix.OMR_KERNEL}}/$d"
+            ln -sfn "${{matrix.OMR_TARGET}}" "deploy/release/${{env.SOURCE_TAG}}-${{matrix.OMR_KERNEL}}/$d"
           done
           # Installed routers and the sysupgrade server use the path without
           # the kernel
           if [ "${{matrix.OMR_KERNEL}}" = "${{env.OMR_RELEASE_KERNEL}}" ]; then
+            mkdir -p "deploy/release/${{env.SOURCE_TAG}}"
             for d in ${{matrix.OMR_TARGET}} ${{ matrix.OMR_LINKS }}; do
               [ -L "deploy/release/${{env.SOURCE_TAG}}/$d" ] || rm -rf "deploy/release/${{env.SOURCE_TAG}}/$d"
-              ln -sfn "${{matrix.OMR_KERNEL}}/$d" "deploy/release/${{env.SOURCE_TAG}}/$d"
+              ln -sfn "../${{env.SOURCE_TAG}}-${{matrix.OMR_KERNEL}}/$d" "deploy/release/${{env.SOURCE_TAG}}/$d"
             done
           fi
         host: ${{ secrets.OMR_DEPLOY_HOST }}
@@ -337,7 +340,7 @@ jobs:
       uses: ysurac/action-rsync@1032c2593f9067e6ce901a1d77c6342dc50bcd24 # master as of 2026-10-12
       env:
         ARGS: -av --delete-after
-        TARGET: deploy/release/${{steps.branch_name.outputs.SOURCE_TAG}}/${{matrix.OMR_KERNEL}}/${{matrix.OMR_TARGET}}
+        TARGET: deploy/release/${{steps.branch_name.outputs.SOURCE_TAG}}-${{matrix.OMR_KERNEL}}/${{matrix.OMR_TARGET}}
         SOURCE: ./bin/
         KEY: ${{ secrets.PRIVATE_KEY }}
         USER: deploy
