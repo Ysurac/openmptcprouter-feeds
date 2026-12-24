@@ -10,6 +10,8 @@ USE_PROCD=1
 
 # shellcheck disable=SC1091
 . /lib/functions.sh
+# shellcheck disable=SC1091
+[ -r "${OMR_LIB_DIR:-/usr/share/omr/lib}/omr-uci-lock.sh" ] && . "${OMR_LIB_DIR:-/usr/share/omr/lib}/omr-uci-lock.sh"
 
 # Get the lan interface name
 lan_device=
@@ -529,31 +531,8 @@ _cleanup() {
 # uci still reads and commits the shared /tmp/.uci changes.) Held while
 # this script has changes pending; omr-bypass runs can take minutes on a
 # small board, a run that still holds it after that goes on without it.
-_UCI_LOCK="/var/run/omr-bypass.lock"
 _uci_lock() {
-	local _i=0 _pid
-	while ! mkdir "$_UCI_LOCK" 2>/dev/null; do
-		_pid="$(cat "$_UCI_LOCK/pid" 2>/dev/null)"
-		# Left by a killed process: one waiter at a time, and only if it is
-		# still that pid's, or the second removed the first one's new lock
-		if [ -n "$_pid" ] && ! kill -0 "$_pid" 2>/dev/null && mkdir "$_UCI_LOCK/gone" 2>/dev/null; then
-			if [ "$(cat "$_UCI_LOCK/pid" 2>/dev/null)" = "$_pid" ]; then
-				mv "$_UCI_LOCK" "$_UCI_LOCK.$$"
-				rm -rf "$_UCI_LOCK.$$"
-			else
-				rmdir "$_UCI_LOCK/gone"
-			fi
-			continue
-		fi
-		_i=$((_i + 1))
-		if [ "$_i" -ge 300 ]; then
-			logger -t "omr-dscp" "omr-bypass still holds its lock after ${_i}s, going on"
-			return 1
-		fi
-		sleep 1
-	done
-	echo "$$" > "$_UCI_LOCK/pid"
-	_uci_locked=1
+	omr_uci_lock 300
 }
 # fw4 reads the pending changes too: a reload during a run (each ifup does
 # one) loaded the sections built so far, and firewall.omr-server, which it
@@ -574,8 +553,7 @@ _fw4_lock() {
 }
 _uci_unlock() {
 	exec 1000>&-
-	[ "$_uci_locked" = "1" ] && rm -rf "$_UCI_LOCK"
-	_uci_locked=""
+	omr_uci_unlock
 }
 
 # What omr-dscp generates, to tell whether a run changed anything

@@ -6,6 +6,7 @@ USE_PROCD=1
 EXTRA_COMMANDS="reload_rules bypass_asn update_db"
 
 . /usr/lib/unbound/iptools.sh
+[ -r "${OMR_LIB_DIR:-/usr/share/omr/lib}/omr-uci-lock.sh" ] && . "${OMR_LIB_DIR:-/usr/share/omr/lib}/omr-uci-lock.sh"
 
 # dnsmasq writes one nftset= line per UCI ipset entry; its config parser has a
 # ~1024-byte line buffer, so cap how many domains go into each entry.
@@ -3151,43 +3152,20 @@ _ensure_ndpid_running() {
 }
 
 # The lock start_service and stop_service hold while they change the
-# generated sections
-_OMR_LOCK="/var/run/omr-bypass.lock"
-_omr_locked=""
-
-# _omr_lock <seconds>: take the lock, waiting at most <seconds> for the
+# generated sections: omr_uci_lock's, also taken by the other scripts that
+# change the firewall config.
+# _omr_lock <seconds>: take it, waiting at most <seconds> for the
 # instance that holds it; 1 when it never freed
 _omr_lock() {
-	local _lock_wait=0 _lock_pid
-	while ! mkdir "$_OMR_LOCK" 2>/dev/null; do
-		# A holder killed before its trap could run left the lock, and
-		# every later run gave up here until a reboot. One waiter at a
-		# time, and only if it is still that pid's, or the second removed
-		# the first one's new lock.
-		_lock_pid="$(cat "$_OMR_LOCK/pid" 2>/dev/null)"
-		if [ -n "$_lock_pid" ] && ! kill -0 "$_lock_pid" 2>/dev/null && mkdir "$_OMR_LOCK/gone" 2>/dev/null; then
-			if [ "$(cat "$_OMR_LOCK/pid" 2>/dev/null)" = "$_lock_pid" ]; then
-				logger -t "omr-bypass" "Removing the lock of pid $_lock_pid, which is gone"
-				mv "$_OMR_LOCK" "$_OMR_LOCK.$$"
-				rm -rf "$_OMR_LOCK.$$"
-			else
-				rmdir "$_OMR_LOCK/gone"
-			fi
-			continue
-		fi
-		_lock_wait=$((_lock_wait + 1))
-		[ "$_lock_wait" -ge "$1" ] && return 1
-		sleep 1
-	done
-	echo "$$" > "$_OMR_LOCK/pid"
-	_omr_locked=1
-	trap "rm -rf '$_OMR_LOCK'" EXIT HUP INT TERM
+	# an omr-tracker from before it: no lock is better than no bypass
+	command -v omr_uci_lock >/dev/null || return 0
+	omr_uci_lock "$1" || return 1
+	trap "rm -rf '$OMR_UCI_LOCK'" EXIT HUP INT TERM
 }
 
 _omr_unlock() {
-	[ -n "$_omr_locked" ] || return 0
-	rm -rf "$_OMR_LOCK"
-	_omr_locked=""
+	[ -n "$_omr_uci_locked" ] || return 0
+	omr_uci_unlock
 	trap - EXIT HUP INT TERM
 }
 

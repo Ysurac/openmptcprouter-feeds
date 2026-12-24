@@ -15,9 +15,10 @@
 OMR_UCI_LOCK="${OMR_UCI_LOCK:-/var/run/omr-bypass.lock}"
 _omr_uci_locked=""
 
-# omr_uci_lock: waits 60 s at most, then the caller goes on without it
+# omr_uci_lock [seconds]: waits that long at most (60 by default), then
+# returns 1 without the lock: the caller goes on without it, or gives up
 omr_uci_lock() {
-	local _i=0 _pid
+	local _i=0 _pid _who="${initscript:-$0}"
 	while ! mkdir "$OMR_UCI_LOCK" 2>/dev/null; do
 		_pid="$(cat "$OMR_UCI_LOCK/pid" 2>/dev/null)"
 		# Left by a killed process. One waiter at a time, and only if it is
@@ -33,8 +34,8 @@ omr_uci_lock() {
 			continue
 		fi
 		_i=$((_i + 1))
-		if [ "$_i" -ge 60 ]; then
-			logger -t "omr-uci-lock" "${0##*/}: the firewall config is still being changed after ${_i}s, going on"
+		if [ "$_i" -ge "${1:-60}" ]; then
+			logger -t "omr-uci-lock" "${_who##*/}: the firewall config is still being changed after ${_i}s"
 			return 1
 		fi
 		sleep 1

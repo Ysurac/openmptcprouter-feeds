@@ -25,7 +25,7 @@ endef
 define Package/$(PKG_NAME)-nft
 SECTION:=net
 CATEGORY:=Network
-DEPENDS:= +dnsmasq-full
+DEPENDS:= +dnsmasq-full +omr-tracker
 TITLE:=OMR-DSCP nft
 endef
 
