@@ -39,6 +39,18 @@ fi
 # Put in standby by its tracker: down on purpose too, so not brought back up
 [ -n "$OMR_TRACKER_STANDBY_OFF" ] && quota_cut="true"
 
+# Another script is working on this modem (operator change) and brings the
+# interface back itself: an ifup from here would cancel its work. The file
+# holds its PID, so that one left by a killed script holds nothing.
+_interface_held() {
+	local pid
+	read -r pid 2>/dev/null < "${OMR_TRACKER_HOLD_DIR:-/tmp/omr-tracker-hold}/$OMR_TRACKER_INTERFACE" || return 1
+	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+# Checked on each call: the hold can start during the sleeps of the recovery
+ifup() { _interface_held || command ifup "$@"; }
+ifdown() { _interface_held || command ifdown "$@"; }
+
 # The down mail and script alerts, also sent in monitor only mode
 _alert_down() {
 	# Standby is no failure
@@ -137,7 +149,7 @@ if [ "$OMR_TRACKER_STATUS" = "ERROR" ] || { [ "$OMR_TRACKER_INTERFACE" != "omrvp
 	#if [ -n "$OMR_TRACKER_INTERFACE" ] && [ -n "$OMR_TRACKER_DEVICE" ] && [ "$(uci -q get network.$OMR_TRACKER_INTERFACE.proto)" = "modemmanager" ] && [ "$interface_up" = "false" ] && [ "$interface_available" = "false" ] && [ "$interface_pending" = "false" ] && [ "$interface_autostart" = "true" ]; then
 	# Not while the tries_up streak holds the status in ERROR: the modem
 	# answers again, resetting it there restarted the whole recovery
-	if [ "$quota_cut" != "true" ] && [ -z "$OMR_TRACKER_RECOVERING" ] && [ -n "$OMR_TRACKER_INTERFACE" ] && [ "$(uci -q get network.$OMR_TRACKER_INTERFACE.proto)" = "modemmanager" ] && [ "$(uci -q get openmptcprouter.settings.disable_modemmanager)" != "1" ]; then
+	if [ "$quota_cut" != "true" ] && ! _interface_held && [ -z "$OMR_TRACKER_RECOVERING" ] && [ -n "$OMR_TRACKER_INTERFACE" ] && [ "$(uci -q get network.$OMR_TRACKER_INTERFACE.proto)" = "modemmanager" ] && [ "$(uci -q get openmptcprouter.settings.disable_modemmanager)" != "1" ]; then
 		modemfind="0"
 		device="$(uci -q get network.$OMR_TRACKER_INTERFACE.device)"
 		. /usr/share/ModemManager/modemmanager.common
