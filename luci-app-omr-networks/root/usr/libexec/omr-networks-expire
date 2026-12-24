@@ -2,13 +2,31 @@
 # Run each minute by cron, for the networks of Network > Networks by usage:
 # - turns off a network whose time limit is past, with its Wi-Fi. The limit
 #   is dropped then, so a network turned on again by hand stays on;
-# - turns a network with a weekly schedule on or off at its times. Only at
-#   those minutes: in between, it can be turned on or off by hand.
+# - turns a network with a weekly schedule on or off at its times. Only then:
+#   in between, it can be turned on or off by hand. A time that passed since
+#   the last run (router off, clock set) is caught up, so after a reboot
+#   the network is as its schedule says.
 
 now="$(date +%s)"
 hm="$(date +%H:%M)"
 dow="$(date +%u)"
 changed=""
+LAST=/var/run/omr-networks-expire.last
+
+# Minutes since the last run, none when the clock went back. The first run
+# after boot catches up a whole week.
+# shortcut: a router without a clock battery has an old time until NTP sets it:
+# 3 minutes are left for that, a later NTP is caught up as a clock change
+last="$(cat "$LAST" 2>/dev/null)"
+read -r up _ < /proc/uptime
+if [ -n "$last" ]; then
+	gap=$(( now / 60 - last ))
+elif [ "${up%%.*}" -ge 180 ]; then
+	gap=10080
+else
+	gap=0
+fi
+[ -n "$last" ] || [ "$gap" -gt 0 ] && echo $(( now / 60 )) > "$LAST"
 
 # $1: the network, $2: 1 on, 0 off
 _set() {
@@ -39,10 +57,21 @@ _min() {
 	echo $(( ${h#0} * 60 + ${m#0} ))
 }
 
-# $1 the day (1-7) is in the network's days
-_day() {
-	case " $days " in *" $1 "*) return 0 ;; esac
-	return 1
+# The last switch of a schedule: "<on|off> <minutes ago>"
+# $1: days (1-7, turned on), $2: on, $3: off (HH:MM), the next day when earlier
+_last_switch() {
+	local d age t best=10080 what="" on off
+	on="$(_min "$2")"
+	off="$(_min "$3")"
+	[ "$off" -lt "$on" ] && off=$(( off + 1440 ))
+	t=$(( (dow - 1) * 1440 + $(_min "$hm") ))
+	for d in $1; do
+		age=$(( (t - (d - 1) * 1440 - on + 20160) % 10080 ))
+		[ "$age" -lt "$best" ] && best="$age" what="on"
+		age=$(( (t - (d - 1) * 1440 - off + 20160) % 10080 ))
+		[ "$age" -lt "$best" ] && best="$age" what="off"
+	done
+	echo "$what $best"
 }
 
 for n in $(uci -q show network | sed -n "s/^network\.\([^.]*\)\.omr_networks=.*/\1/p"); do
@@ -57,14 +86,12 @@ for n in $(uci -q show network | sed -n "s/^network\.\([^.]*\)\.omr_networks=.*/
 	off="$(uci -q get "network.${n}.omr_networks_off")"
 	[ -n "$days" ] && [ -n "$on" ] && [ -n "$off" ] || continue
 	disabled="$(uci -q get "network.${n}.disabled")"
-	if [ "$hm" = "$on" ] && _day "$dow" && [ "$disabled" = "1" ]; then
+	switch="$(_last_switch "$days" "$on" "$off")"
+	[ "${switch#* }" -lt "$gap" ] || continue
+	if [ "${switch% *}" = "on" ] && [ "$disabled" = "1" ]; then
 		_set "$n" 1
 		logger -t omr-networks "schedule: network ${n} turned on"
-	elif [ "$hm" = "$off" ] && [ "$disabled" != "1" ]; then
-		# past midnight, the day it was turned on is yesterday
-		d="$dow"
-		[ "$(_min "$off")" -lt "$(_min "$on")" ] && d=$(( dow == 1 ? 7 : dow - 1 ))
-		_day "$d" || continue
+	elif [ "${switch% *}" = "off" ] && [ "$disabled" != "1" ]; then
 		_set "$n" 0
 		logger -t omr-networks "schedule: network ${n} turned off"
 	fi
