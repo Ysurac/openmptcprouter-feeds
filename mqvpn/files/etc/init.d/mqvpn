@@ -13,6 +13,8 @@ USE_PROCD=1
 
 CONF=/var/run/mqvpn.conf
 
+[ -r "${OMR_LIB_DIR:-/usr/share/omr/lib}/omr-uci-lock.sh" ] && . "${OMR_LIB_DIR:-/usr/share/omr/lib}/omr-uci-lock.sh"
+
 EXTRA_COMMANDS="routed_lan"
 EXTRA_HELP="	routed_lan	Apply the routed LAN nat rule (openmptcprouter-vps, once the VPS confirms)"
 
@@ -385,6 +387,7 @@ _routed_lan_nat() {
 	have="$(uci -q show firewall | sed -n "s/^firewall\.omr_mqvpn_routed_[0-9]*\.src_ip='\{0,1\}\([^']*\)'\{0,1\}$/\1/p" | sort -u | tr '\n' ' ')"
 	[ -n "$have" ] && have="$have|$(uci -q get firewall.omr_mqvpn_routed_0.device)"
 	[ "$have" = "${want:+$want|$tun}" ] && return 0
+	omr_uci_lock
 	for net in $(uci -q show firewall | sed -n 's/^firewall\.\(omr_mqvpn_routed_[0-9]*\)=nat$/\1/p'); do
 		uci -q delete "firewall.$net"
 	done
@@ -402,6 +405,7 @@ _routed_lan_nat() {
 		n=$((n + 1))
 	done
 	uci -q commit firewall
+	omr_uci_unlock
 	/etc/init.d/firewall reload >/dev/null 2>&1
 	return 0
 }
