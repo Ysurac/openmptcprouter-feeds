@@ -57,7 +57,7 @@ _pending() {
 # Send a message to every target still missing it. $1 sender, $2 date,
 # $3 text, $4 keys (one per part), $5 SIM indexes
 _forward() {
-	local t k all=1
+	local t k all=1 sent=""
 	for t in $targets; do
 		_pending "$t" "${4%%
 *}" || continue
@@ -65,12 +65,13 @@ _forward() {
 			*" $t "*) ;;
 			*)
 				if [ -z "$3" ]; then
-					:
+					logger -t sms-forward "an SMS from $1 has no readable text, not forwarded by $t"
 				# never send the SMS of the forwarding number back to it
 				elif [ "$t" = "sms" ] && [ "$(echo "$1" | tr -cd '0-9' | tail -c 9)" = "$(echo "$number" | tr -cd '0-9' | tail -c 9)" ]; then
 					:
 				elif "_send_$t" "$1" "$2" "$3"; then
 					logger -t sms-forward "SMS from $1 forwarded by $t"
+					sent=1
 				else
 					logger -t sms-forward "forwarding the SMS from $1 by $t failed, retrying later"
 					all=0
@@ -82,7 +83,8 @@ _forward() {
 			echo "$t:$k" >> "$SEEN"
 		done
 	done
-	[ "$all" = "1" ] && [ -z "$primed" ] && [ "$(_get forward_delete)" = "1" ] || return 0
+	# not one that was only skipped: the SIM has the only copy
+	[ "$all" = "1" ] && [ -n "$sent" ] && [ -z "$primed" ] && [ "$(_get forward_delete)" = "1" ] || return 0
 	for k in $5; do
 		sms_tool -d "$port" delete "$k" >/dev/null 2>&1
 	done
