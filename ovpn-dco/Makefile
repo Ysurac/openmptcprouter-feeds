@@ -10,13 +10,13 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=ovpn-dco
-PKG_VERSION:=0.2.20241216
+PKG_VERSION:=0.2.20261119
 PKG_RELEASE:=1
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://github.com/OpenVPN/ovpn-dco.git
-PKG_SOURCE_VERSION:=46c77df6987fdfbf2046f938636239fcd014c717
+PKG_SOURCE_VERSION:=8b96546accd806e7616994cf79895d8a2e40b614
 
 PKG_MAINTAINER:=Yannick Chabanois <contact@openmptcprouter.com>
 PKG_LICENSE:=GPL-2.0-only
