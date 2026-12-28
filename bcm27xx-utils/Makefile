@@ -3,13 +3,13 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=bcm27xx-utils
-PKG_VERSION:=2024.10.25
+PKG_VERSION:=2026.12.22
 PKG_RELEASE:=1
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/raspberrypi/utils.git
-PKG_SOURCE_VERSION:=6a2a6becebbc38fde34a94386457ac8210f9119b
-PKG_MIRROR_HASH:=a775c7ffb9fac2d798ec8e0a4c7707eb7133cbc9c4418a1cf9434f87c42c01bb
+PKG_SOURCE_VERSION:=c766eb31efe79da8ad9043ca058351f3811f0382
+PKG_MIRROR_HASH:=5d62be7a97ba040d4f783fd1f09ac45bafe2746a520b10071ee4ad7183da46b5
 
 PKG_FLAGS:=nonshared
 PKG_BUILD_FLAGS:=no-lto
@@ -17,10 +17,15 @@ PKG_BUILD_FLAGS:=no-lto
 PKG_LICENSE:=BSD-3-Clause
 PKG_LICENSE_FILES:=LICENCE
 
+# rpi-gpu-usage, built but not packaged
+PKG_BUILD_DEPENDS:=ncurses
 CMAKE_INSTALL:=1
 
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/cmake.mk
+
+# rpifwcrypto is not packaged: do not build it when gnutls is in staging
+CMAKE_OPTIONS += -DHAVE_GNUTLS_CRYPTO_H=OFF
 
 define Package/bcm27xx-utils
   SECTION:=utils
@@ -53,6 +58,7 @@ define Package/bcm27xx-utils/install
 	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/usr/bin/overlaycheck $(1)/usr/bin
 	$(INSTALL_DATA) $(PKG_INSTALL_DIR)/usr/bin/overlaycheck_exclusions.txt $(1)/usr/bin
 	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/usr/bin/ovmerge $(1)/usr/bin
+	$(INSTALL_DATA) $(PKG_INSTALL_DIR)/usr/bin/ovmerge_engine.py $(1)/usr/bin
 
 	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/usr/bin/pinctrl $(1)/usr/bin
 
