@@ -266,7 +266,7 @@ return L.view.extend({
 
 		o = s.option(form.Value, 'init_max_path_id', _('Initial max path ID'));
 		o.description = _('draft-21 initial_max_path_id transport parameter. Lower it (e.g. 2) to force PATHS_BLOCKED for testing; leave empty for the default');
-		o.datatype = 'uinteger';
+		o.datatype = 'and(uinteger,max(128))';
 		o.rmempty = true;
 
 		o = s.option(form.Flag, 'redundant', _('Redundant mode'));

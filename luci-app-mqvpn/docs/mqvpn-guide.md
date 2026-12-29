@@ -55,7 +55,7 @@ Reno/Copa/Unlimited/None). **Auto WAN** — when on (default), every WAN
 interface becomes a path automatically and the **Paths**/**Backup
 paths** lists below are hidden; turn it off to pick interfaces
 explicitly. **Reinjection control** + **Reinjection mode**
-(Default/Deadline/Datagram) — retransmit-on-another-path behavior.
+(Default/Deadline) — retransmit-on-another-path behavior.
 **FEC** + **FEC scheme** (Galois Calculation/Packet Mask/Reed-Solomon/XOR)
 — Forward Error Correction, included in the OpenMPTCProuter build (the
 Metrics page shows **FEC support: enabled**). **Sync path labels to server** —
@@ -63,7 +63,8 @@ announces this path's weight/DSCP mask (set via the control API, from the
 Network page's "DSCP / Weight Routing" section — not from this form) so
 the server's downlink scheduling adopts the same labels; downlink always
 mirrors upload, it can't be pinned independently. **Initial max path ID**
-— lower it (e.g. `2`) to deliberately force `PATHS_BLOCKED`, for testing.
+— at most `128`; lower it (e.g. `2`) to deliberately force
+`PATHS_BLOCKED`, for testing.
 
 ### Reorder
 
