@@ -456,12 +456,15 @@ function build_issues(settings, counters, wans)
 
 	local stale, recover = counters.SubflowStale or 0, counters.SubflowRecover or 0
 	if stale > 0 then
+		-- Counters since boot, not live state: a subflow closed while stale
+		-- never counts as recovered, so this can't tell what is stale now.
 		local stuck = stale - recover
 		if stuck > 0 then
-			add_issue(issues, "error", "mptcp_blackhole",
-				string.format("%d subflow(s) currently marked stale (possible blackhole) out of %d total.", stuck, stale),
-				"A path stopped acknowledging data for one or more subflows; the kernel is avoiding it. " ..
-				"If this keeps climbing on one specific WAN, that WAN's path is likely being blackholed.")
+			add_issue(issues, "warning", "mptcp_blackhole",
+				string.format("%d of the %d subflow(s) marked stale since boot did not recover.", stuck, stale),
+				"A path stopped acknowledging data sent by this router (upload), so the kernel moved it to another " ..
+				"subflow. Subflows closed since then stay in this count: a small, stable number is harmless. If it " ..
+				"keeps climbing, one of the WANs is losing or blocking traffic.")
 		else
 			add_issue(issues, "warning", "mptcp_blackhole_recovered",
 				string.format("%d subflow(s) were marked stale but all recovered.", stale),
@@ -505,42 +508,22 @@ function build_issues(settings, counters, wans)
 			"this keeps climbing, check free memory and whether any proxy process is stalled.")
 	end
 
-	-- Split by direction, not just summed: which side is doing the closing
-	-- matters. Confirmed live on the bench (2026-08-16) -- a steady climb
-	-- here traced back to OMR's own per-WAN shadowsocks health-check loop
-	-- (omr-tracker-ss) opening a fresh MPTCP connection through the
-	-- mptcp-enabled sslocal proxy every ~10s and closing it abortively, NOT
-	-- to path interference or the VPS dropping the tunnel -- confirmed by
-	-- MPRstRx staying ~0 while MPRstTx climbed, and by reproducing an
-	-- MPRstTx increment live by firing that exact health-check request.
+	-- Resets sent mostly by this router are routine: the omr-tracker-ss health
+	-- check closes a proxied MPTCP connection abortively every ~10s (confirmed
+	-- on the bench). Only report them when the peer resets a fair share too.
 	local reset_tx = (counters.MPRstTx or 0) + (counters.MPFastcloseTx or 0)
 	local reset_rx = (counters.MPRstRx or 0) + (counters.MPFastcloseRx or 0)
 	local resets = reset_tx + reset_rx
-	if resets > 0 then
+	if reset_rx > 0 and reset_tx < reset_rx * 3 then
 		local rate_suffix = ""
 		local uptime = uptime_seconds()
 		if uptime and uptime >= 60 then
 			rate_suffix = string.format(" (~%.1f/hour since boot)", resets / (uptime / 3600))
 		end
-		if reset_rx == 0 or reset_tx >= reset_rx * 3 then
-			-- Tx-heavy: this router is doing almost all the closing and the
-			-- peer is barely ever resetting back. That's the signature of a
-			-- local abortive close (e.g. a health-check script tearing down
-			-- its own short-lived proxied connection), not the peer/path
-			-- forcing the connection shut.
-			add_issue(issues, "warning", "mptcp_resets",
-				string.format("%d MPTCP-level reset/fastclose event(s) sent by this router%s.", reset_tx, rate_suffix),
-				"Almost all of these were sent by this router, not the peer (received resets are near zero) -- " ..
-				"that points at something local doing an abortive close of its own MPTCP connections (a common " ..
-				"cause: a health-check/keepalive script that opens a proxied connection, makes one quick request, " ..
-				"then closes it hard) rather than active interference on the path or the VPS dropping the tunnel. " ..
-				"Only worth escalating if it's paired with rising SubflowStale/Blackhole counters above.")
-		else
-			add_issue(issues, "warning", "mptcp_resets",
-				string.format("%d MPTCP-level reset/fastclose event(s)%s.", resets, rate_suffix),
-				"One side force-closed the whole MPTCP connection (all subflows at once) rather than a single " ..
-				"subflow -- can indicate active interference or the proxy/VPN tunnel dropping abruptly.")
-		end
+		add_issue(issues, "warning", "mptcp_resets",
+			string.format("%d MPTCP-level reset/fastclose event(s)%s.", resets, rate_suffix),
+			"One side force-closed the whole MPTCP connection (all subflows at once) rather than a single " ..
+			"subflow -- can indicate active interference or the proxy/VPN tunnel dropping abruptly.")
 	end
 
 	local addr_drop = (counters.AddAddrDrop or 0) + (counters.RmAddrDrop or 0)

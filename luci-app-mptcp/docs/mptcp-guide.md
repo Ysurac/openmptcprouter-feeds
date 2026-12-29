@@ -77,15 +77,11 @@ failures, dropped ADD_ADDR/RM_ADDR signalling), refreshed every 15 seconds.
 
 ![MPTCP Diagnostics](images/01a-diagnostics.png)
 
-On this bench, the issue list actually fired: an orange banner flagging
-*"2644 MPTCP-level reset/fastclose event(s) sent by this router (~119/hour
-since boot)"* — with its own plain-English caveat underneath explaining
-that a high count sent *by the router itself* (as opposed to received) is
-usually just abortive closes from its own health-check/keepalive probes
-opening a connection, sending one request, then closing it, and is only
-worth escalating if paired with rising Blackhole/SubflowStale counters —
-which is exactly the kind of self-diagnosis this page exists to save you
-from having to work out by hand.
+The counters are totals since boot, not live state. Resets sent mostly by
+the router itself are not listed as an issue (the screenshot predates
+this): they are usually its own health checks closing their connections.
+They stay visible in the counters table. Stale subflows that did not
+recover only matter if their number keeps climbing.
 
 A **Per-WAN MPTCP endpoint status** table cross-checks every
 multipath-enabled interface against `ip mptcp endpoint show`: a WAN can
