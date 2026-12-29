@@ -344,8 +344,8 @@ return L.view.extend({
 		s.anonymous = true;
 
 		o = s.option(form.ListValue, 'proto', _('Protocol'));
+		/* the only protocol mqvpn reorders: it applied a TCP rule to UDP */
 		o.value('udp', _('UDP'));
-		o.value('tcp', _('TCP'));
 		o.rmempty = false;
 
 		o = s.option(form.Value, 'port', _('Port'));

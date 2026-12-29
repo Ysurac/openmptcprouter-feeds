@@ -479,7 +479,8 @@ _mqvpn_vps_pin() {
 
 # The router's reorder rules as the members of the JSON array the server takes
 # (at most 16, the server's limit), in uci order. A rule the server would
-# refuse is left out: it refuses the whole request, scheduler included.
+# refuse is left out: it refuses the whole request, scheduler included. So is
+# a TCP one: mqvpn only reorders UDP and applied it to that UDP port.
 _mqvpn_reorder_rules_json() {
 	local i=0 n=0 proto port profile out=""
 	while [ "$n" -lt 16 ] && [ -n "$(uci -q get "mqvpn.@reorder_rule[$i]")" ]; do
@@ -487,7 +488,7 @@ _mqvpn_reorder_rules_json() {
 		port="$(uci -q get "mqvpn.@reorder_rule[$i].port")"
 		profile="$(uci -q get "mqvpn.@reorder_rule[$i].profile")"
 		i=$((i + 1))
-		case "$proto" in udp|tcp) ;; *) continue ;; esac
+		[ "$proto" = "udp" ] || continue
 		case "$port" in ''|*[!0-9]*) continue ;; esac
 		[ "${#port}" -le 5 ] && [ "$port" -le 65535 ] || continue
 		case "$profile" in cellular_bond|fiber_lte|quic_bulk|low_latency|default_udp) ;; *) continue ;; esac
@@ -497,7 +498,8 @@ _mqvpn_reorder_rules_json() {
 	echo "$out"
 }
 
-# The reorder rules of VPS config $1, written as _mqvpn_reorder_rules_json does
+# The reorder rules of VPS config $1, written as _mqvpn_reorder_rules_json does,
+# only those of protocol $2 when given
 _mqvpn_vps_reorder_rules() {
 	local i=0 proto port profile out=""
 	while [ "$i" -lt 16 ]; do
@@ -505,8 +507,9 @@ _mqvpn_vps_reorder_rules() {
 		[ -z "$proto" ] && break
 		port="$(echo "$1" | jsonfilter -q -e "@.mqvpn.reorder_rules[$i].port")"
 		profile="$(echo "$1" | jsonfilter -q -e "@.mqvpn.reorder_rules[$i].profile")"
-		out="${out:+$out, }{\"proto\": \"$proto\", \"port\": $port, \"profile\": \"$profile\"}"
 		i=$((i + 1))
+		[ -n "$2" ] && [ "$proto" != "$2" ] && continue
+		out="${out:+$out, }{\"proto\": \"$proto\", \"port\": $port, \"profile\": \"$profile\"}"
 	done
 	echo "$out"
 }
@@ -786,7 +789,7 @@ _set_mqvpn_vps() {
 	# stamps its packets only once the server echoed the reorder header, and
 	# the server's own setting decides that. Never sent before, it stayed off
 	# on the server (omr-admin's default) whatever the MQVPN page said.
-	local reorder_enabled reorder_max_wait_ms reorder_cap_packets reorder_rules
+	local reorder_enabled reorder_max_wait_ms reorder_cap_packets reorder_rules reorder_rules_send
 	local current_reorder_enabled current_reorder_max_wait_ms current_reorder_cap_packets current_reorder_rules
 	current_reorder_enabled="$(echo "$vps_config" | jsonfilter -q -e '@.mqvpn.reorder.enabled')"
 	[ "$current_reorder_enabled" = "auto" ] && current_reorder_enabled="on"
@@ -817,6 +820,15 @@ _set_mqvpn_vps() {
 	# adopts the server's.
 	reorder_rules="$(_mqvpn_reorder_rules_json)"
 	current_reorder_rules="$(_mqvpn_vps_reorder_rules "$vps_config")"
+	reorder_rules_send="$reorder_rules"
+	# A TCP rule an earlier version sent: the server applies it to UDP too.
+	# Without rules here, the server's others are sent back, even none.
+	case "$current_reorder_rules" in
+		*'"proto": "tcp"'*)
+			[ -z "$reorder_rules" ] && reorder_rules="$(_mqvpn_vps_reorder_rules "$vps_config" udp)"
+			reorder_rules_send=1
+			;;
+	esac
 
 	# mqvpn 0.18.0: PathMTU and PMTUD have to match on both ends, the TUN
 	# batching follows the router's choice. Only a server that reports them
@@ -873,7 +885,7 @@ _set_mqvpn_vps() {
 		[ "$current_reorder_enabled" != "$reorder_enabled" ] && push=1
 		[ "$current_reorder_max_wait_ms" != "$reorder_max_wait_ms" ] && push=1
 		[ "$current_reorder_cap_packets" != "$reorder_cap_packets" ] && push=1
-		[ -n "$reorder_rules" ] && [ "$current_reorder_rules" != "$reorder_rules" ] && push=1
+		[ -n "$reorder_rules_send" ] && [ "$current_reorder_rules" != "$reorder_rules" ] && push=1
 	fi
 	[ -n "$current_path_mtu" ] && [ "$current_path_mtu" != "$path_mtu" ] && push=1
 	[ -n "$current_pmtud" ] && [ "$current_pmtud" != "$pmtud" ] && push=1
@@ -884,7 +896,7 @@ _set_mqvpn_vps() {
 		settings='{"key": "'$key'", "port": '$port', "scheduler": "'$scheduler'", "cc": "'$cc'", "fec_enable": '$fec_enable', "fec_scheme": "'$fec_scheme'", "reinjection_control": '$reinjection_control', "reinjection_mode": "'$reinjection_mode'"'
 		[ -n "$reorder_enabled" ] && \
 			settings="$settings"', "reorder": {"enabled": "'$reorder_enabled'", "max_wait_ms": '$reorder_max_wait_ms', "cap_packets": '$reorder_cap_packets'}'
-		[ -n "$reorder_rules" ] && settings="$settings"', "reorder_rules": ['$reorder_rules']'
+		[ -n "$reorder_rules_send" ] && settings="$settings"', "reorder_rules": ['$reorder_rules']'
 		[ -n "$current_path_mtu" ] && settings="$settings"', "path_mtu": '$path_mtu
 		[ -n "$current_pmtud" ] && settings="$settings"', "pmtud": '$pmtud
 		[ -n "$current_tun_offload" ] && settings="$settings"', "tun_offload": '$tun_offload
@@ -4625,11 +4637,13 @@ _set_config_from_vps() {
 				[ -z "$mqvpn_rule_proto" ] && break
 				mqvpn_rule_port="$(echo "$vps_config" | jsonfilter -q -e "@.mqvpn.reorder_rules[$mqvpn_rule_idx].port")"
 				mqvpn_rule_profile="$(echo "$vps_config" | jsonfilter -q -e "@.mqvpn.reorder_rules[$mqvpn_rule_idx].profile")"
+				mqvpn_rule_idx=$((mqvpn_rule_idx + 1))
+				# mqvpn only reorders UDP
+				[ "$mqvpn_rule_proto" = "udp" ] || continue
 				uci -q add mqvpn reorder_rule >/dev/null
 				uci -q set "mqvpn.@reorder_rule[-1].proto=$mqvpn_rule_proto"
 				[ -n "$mqvpn_rule_port" ] && uci -q set "mqvpn.@reorder_rule[-1].port=$mqvpn_rule_port"
 				[ -n "$mqvpn_rule_profile" ] && uci -q set "mqvpn.@reorder_rule[-1].profile=$mqvpn_rule_profile"
-				mqvpn_rule_idx=$((mqvpn_rule_idx + 1))
 			done
 		fi
 		if [ -n "$(uci -q changes mqvpn)" ]; then

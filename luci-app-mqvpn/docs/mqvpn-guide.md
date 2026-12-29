@@ -73,7 +73,7 @@ Two independent pieces:
   buffer** (off by default — inner-UDP reordering has a latency cost),
   **Max wait (ms)**, **Cap packets** (per-flow buffer size, power of two).
 - **Reorder rules** is a separate table (empty on this bench) for
-  *per-flow overrides*: match a **Protocol** (TCP/UDP) + **Port** and
+  *per-flow overrides*: match a UDP **Port** (mqvpn only reorders UDP) and
   apply a canned **Profile** (`Cellular Bond`, `Fiber + LTE`, `QUIC
   Bulk`, `Low Latency`, or `Default UDP` pass-through) instead of the
   global Reorder settings above — for traffic that needs different
