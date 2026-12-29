@@ -57,9 +57,8 @@ paths** lists below are hidden; turn it off to pick interfaces
 explicitly. **Reinjection control** + **Reinjection mode**
 (Default/Deadline/Datagram) — retransmit-on-another-path behavior.
 **FEC** + **FEC scheme** (Galois Calculation/Packet Mask/Reed-Solomon/XOR)
-— Forward Error Correction, if the mqvpn build supports it (this bench's
-build reports **FEC support: not built** on the Metrics page, so
-enabling it here wouldn't do anything). **Sync path labels to server** —
+— Forward Error Correction, included in the OpenMPTCProuter build (the
+Metrics page shows **FEC support: enabled**). **Sync path labels to server** —
 announces this path's weight/DSCP mask (set via the control API, from the
 Network page's "DSCP / Weight Routing" section — not from this form) so
 the server's downlink scheduling adopts the same labels; downlink always
@@ -113,5 +112,5 @@ only once reachable does the rest of the page render at all.
 | **Server / tunnel counters** | Aggregate TUN byte counts, datagram sent/received/lost/acked, uptime, and — when the build uses them — the "Hybrid" TCP/datagram/raw-lane packet counters used by mqvpn's fallback transport modes. |
 | **Configured local paths** | The interface list from `list_paths` (client-only) — i.e. what **Auto WAN** or the explicit **Paths** field on Settings resolved to (`eth1, eth2, eth3` here). |
 | **Clients** | One card per connected client (grouped by the **User** label from Settings' Authentication section, or `(global)` if none), each with its endpoint, connected duration, aggregate TUN bytes, and active/total path count, followed by a **per-path table**: state (`active`/`closed`/…), sRTT, min RTT, cwnd, in-flight bytes, TX/RX bytes, sent/received/lost packet counts, and reinjected bytes. A client can carry more paths than are actually active — closed/idle spares (e.g. path IDs 2 and 3 in the screenshot) stick around in the table rather than disappearing. |
-| **FEC / multipath (per client)** | Only appears when the build has FEC support; entirely absent (not even an "unavailable" message) otherwise — this bench's build doesn't have it, so the section is skipped. |
+| **FEC / multipath (per client)** | Only appears when the build has FEC support; entirely absent (not even an "unavailable" message) otherwise. The OpenMPTCProuter build shows it since mqvpn 0.25.0; the screenshot above is from an older version. |
 | **Reorder buffer counters** | Gap/drop/delivery counters for the inner-UDP reorder buffer, even while the feature itself is disabled in Settings (all-zero counters, as in the screenshot, just mean it's never had anything to reorder). If the control API call itself fails, this section shows an **"Unavailable: …"** message instead of silently disappearing. |

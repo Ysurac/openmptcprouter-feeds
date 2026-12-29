@@ -8,14 +8,14 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mqvpn
-PKG_VERSION:=0.24.0
+PKG_VERSION:=0.25.0
 PKG_RELEASE:=1
 PKG_LICENSE:=Apache-2.0
 PKG_LICENSE_FILES:=LICENSE
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/Ysurac/mqvpn.git
-PKG_SOURCE_VERSION:=6848f73175b03fbb20b98efff230ae2cfd52366f
+PKG_SOURCE_VERSION:=046f7f79bdcaa355b579c9a80e8bb093516acf12
 # The commit is in the name: with the version alone, a builder that has an
 # older tarball of this version in dl/ (no hash to check) builds that one
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION)-$(PKG_SOURCE_VERSION).tar.zst
