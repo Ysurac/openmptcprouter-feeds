@@ -309,6 +309,7 @@ return view.extend({
 
 		o = s.option(form.Value, 'username', _('Server username'));
 		o.rmempty = true;
+		o.default = 'openmptcprouter';
 		o.description = _('API username to retrieve personnalized settings from the server.');
 
 		o = s.option(form.Value, 'password', _('Server key'));
