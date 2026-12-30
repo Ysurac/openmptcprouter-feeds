@@ -17,7 +17,7 @@ if [ "$(uci -q get openmptcprouter.settings.version)" = "" ]; then
 			set sqm.wan1.overhead='44'
 			set sqm.wan1.debug_logging='0'
 			set sqm.wan1.verbosity='5'
-			set sqm.wan1.iqdisc_opts='autorate-ingress dual-dsthost'
+			set sqm.wan1.iqdisc_opts='dual-dsthost'
 			set sqm.wan1.eqdisc_opts='dual-srchost'
 			set sqm.wan2=queue
 			set sqm.wan2.qdisc="cake"
@@ -31,7 +31,7 @@ if [ "$(uci -q get openmptcprouter.settings.version)" = "" ]; then
 			set sqm.wan2.upload='0'
 			set sqm.wan2.debug_logging='0'
 			set sqm.wan2.verbosity='5'
-			set sqm.wan2.iqdisc_opts='autorate-ingress dual-dsthost'
+			set sqm.wan2.iqdisc_opts='dual-dsthost'
 			set sqm.wan2.eqdisc_opts='dual-srchost'
 			commit sqm
 		EOF
@@ -50,7 +50,7 @@ if [ "$(uci -q get openmptcprouter.settings.version)" = "" ]; then
 				set sqm.wan3.overhead='44'
 				set sqm.wan3.debug_logging='0'
 				set sqm.wan3.verbosity='5'
-				set sqm.wan3.iqdisc_opts='autorate-ingress dual-dsthost'
+				set sqm.wan3.iqdisc_opts='dual-dsthost'
 				set sqm.wan3.eqdisc_opts='dual-srchost'
 				commit sqm
 			EOF
@@ -70,7 +70,7 @@ if [ "$(uci -q get openmptcprouter.settings.version)" = "" ]; then
 				set sqm.wan4.upload='0'
 				set sqm.wan4.debug_logging='0'
 				set sqm.wan4.verbosity='5'
-				set sqm.wan4.iqdisc_opts='autorate-ingress dual-dsthost'
+				set sqm.wan4.iqdisc_opts='dual-dsthost'
 				set sqm.wan4.eqdisc_opts='dual-srchost'
 				commit sqm
 			EOF
@@ -92,7 +92,6 @@ if [ "$(uci -q get sqm.omrvpn)" = "" ]; then
 		set sqm.omrvpn.debug_logging='0'
 		set sqm.omrvpn.verbosity='5'
 		set sqm.omrvpn.overhead='44'
-		set sqm.omrvpn.iqdisc_opts='autorate-ingress'
 		set sqm.omrvpn.delay_thr_ms='300.0'
 		set sqm.omrvpn.reflector_ping_interval_s='0.5'
 		set sqm.omrvpn.enable_sleep_function='0'
@@ -111,6 +110,17 @@ elif [ -z "$(uci -q get sqm.omrvpn.delay_thr_ms)" ]; then
 		commit sqm
 	EOF
 fi
+
+# autorate-ingress was in the defaults: cake replaces the configured download
+# rate with an estimate of the traffic it sees, so an idle line was shaped to
+# a few Mbit/s or less. Only the values shipped here are changed.
+for opt in $(uci -q show sqm | sed -n "s/^\(sqm\.[^.]*\.iqdisc_opts\)='\{0,1\}autorate-ingress\( dual-dsthost\)\{0,1\}'\{0,1\}\$/\1/p"); do
+	case "$(uci -q get "$opt")" in
+		*dual-dsthost) uci -q set "$opt=dual-dsthost" ;;
+		*) uci -q delete "$opt" ;;
+	esac
+	uci -q commit sqm
+done
 
 sed -i 's/SQM_SYSLOG=1/SQM_SYSLOG=0/g' /etc/sqm/sqm.conf
 

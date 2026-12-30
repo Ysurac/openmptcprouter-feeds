@@ -69,11 +69,12 @@ that screenshot) reveals raw hard limits and latency targets
 (**ilimit**/**elimit**, **itarget**/**etarget**) plus free-form
 **iqdisc_opts**/**eqdisc_opts** strings passed straight to the qdisc with
 no validation — this is where this bench's `wan1`/`wan2`/`wan3` actually
-carry real tuning already (`iqdisc_opts: autorate-ingress dual-dsthost`,
-`eqdisc_opts: dual-srchost`), enabling cake's dual-hashing so autorate's
-ingress shaping and per-host fairness cooperate — not shown expanded here
-since both checkboxes reset on every page load and only one could be
-captured cleanly per screenshot.
+carry real tuning already (`iqdisc_opts: dual-dsthost`,
+`eqdisc_opts: dual-srchost`), enabling cake's per-host fairness. Don't add
+`autorate-ingress`: cake then replaces the configured download rate with an
+estimate of the traffic it sees, which collapses on an idle line. These
+options are not shown expanded here since both checkboxes reset on every
+page load and only one could be captured cleanly per screenshot.
 
 ### Link Layer Adaptation
 
