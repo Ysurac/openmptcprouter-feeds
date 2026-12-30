@@ -11,7 +11,9 @@
 pkg="$1"
 
 if [ -x /usr/bin/apk ]; then
-	if apk list 2>/dev/null | grep installed | grep -q "$pkg"; then
+	# -I: without it apk downloads every index it has no cached copy of, and
+	# waits 20 s for each unreachable repository: the wizard timed out.
+	if apk list -I 2>/dev/null | grep -q "$pkg"; then
 		echo -n 1
 	else
 		echo -n 0
