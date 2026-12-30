@@ -57,6 +57,25 @@ fi
 multipath_config=$(uci -q get "openmptcprouter.$OMR_TRACKER_INTERFACE.multipath")
 [ -z "$multipath_config" ] && multipath_config=$(uci -q get "network.$OMR_TRACKER_INTERFACE.multipath" || echo "off")
 
+# With auto_wan off the path lists decide, as in the mqvpn init script, not
+# the multipath mode: a backup path came back as a normal one, and a WAN in
+# neither list was added.
+case "$(uci -q get mqvpn.multipath.auto_wan)" in
+	0|false|off|no|disabled) auto_wan=0 ;;
+	*) auto_wan=1 ;;
+esac
+if [ "$auto_wan" = "0" ]; then
+	paths="$(uci -q get mqvpn.multipath.path)"
+	backup_paths="$(uci -q get mqvpn.multipath.backup_path)"
+	if [ -n "$paths$backup_paths" ]; then
+		case " $paths | $backup_paths " in
+			*" $OMR_TRACKER_DEVICE "*"|"*) multipath_config="on" ;;
+			*"|"*" $OMR_TRACKER_DEVICE "*) multipath_config="backup" ;;
+			*) exit 0 ;;
+		esac
+	fi
+fi
+
 if [ "$multipath_config" != "on" ] && [ "$multipath_config" != "master" ] && [ "$multipath_config" != "backup" ]; then
 	exit 0
 fi
@@ -86,10 +105,6 @@ fi
 # configuration names the WANs up now, this one included (003-up set it up).
 # A backup path does not replace that implicit primary path.
 mqvpn_conf="${OMR_MQVPN_CONF:-/var/run/mqvpn.conf}"
-case "$(uci -q get mqvpn.multipath.auto_wan)" in
-	0|false|off|no|disabled) auto_wan=0 ;;
-	*) auto_wan=1 ;;
-esac
 if [ "$multipath_config" != "backup" ] && [ "$auto_wan" = "1" ] && \
 	[ -f "$mqvpn_conf" ] && ! grep -q '^Path = ' "$mqvpn_conf"; then
 	_log "mqvpn: no WAN path in its configuration, restart it for $OMR_TRACKER_DEVICE ($OMR_TRACKER_INTERFACE)"
