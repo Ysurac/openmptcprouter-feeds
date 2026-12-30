@@ -361,6 +361,19 @@ _drop_static_tun_mtu() {
 	return 0
 }
 
+# mqvpn turns on the checksum offload of its TUN, and a persistent device
+# (glorytun-udp makes tun0 one) keeps it once mqvpn is gone. The next VPN on
+# it doesn't handle offloads: it sent unfinished checksums, which the VPS
+# dropped as invalid. mqvpn turns it on again when it starts.
+_tun_offload_off() {
+	local tun_name
+	config_load mqvpn
+	config_get tun_name interface tun_name 'mqvpn0'
+	[ -e "${SYSFS_NET:-/sys/class/net}/$tun_name/tun_flags" ] || return 0
+	ethtool -K "$tun_name" tx off >/dev/null 2>&1
+	return 0
+}
+
 # The LAN subnets of the lan zone, as openmptcprouter-vps sends them to /lan
 _lan_subnets() {
 	local intf addr mask
@@ -433,7 +446,7 @@ start_service() {
 	_routed_lan_update
 	config_load mqvpn
 
-	generate_config || return 1
+	generate_config || { _tun_offload_off; return 1; }
 
 	local tun_name
 	config_get tun_name interface tun_name 'mqvpn0'
@@ -453,6 +466,10 @@ start_service() {
 stop_service() {
 	rm -f "$CONF"
 	_routed_lan_update
+}
+
+service_stopped() {
+	_tun_offload_off
 }
 
 service_triggers() {
