@@ -502,6 +502,14 @@ _failback_hold() {
 	return 0
 }
 
+# openvpn.omr.remote tells which server is in use only when OpenVPN is the
+# VPN: it can be unset or stale otherwise. Without any Shadowsocks server
+# section it is the only marker left, whatever the VPN.
+_openvpn_marks_server() {
+	[ "$(uci -q get openmptcprouter.settings.vpn)" = "openvpn" ] || \
+		[ -z "$(uci -q get shadowsocks-libev.sss0)$(uci -q get shadowsocks-rust.sss0)" ]
+}
+
 _check_master() {
 	local name=$1
 	local count=0
@@ -537,7 +545,7 @@ _check_master() {
 				fi
 				if { [ -n "$(uci -q get shadowsocks-libev.sss${count})" ] && [ "$ss_libev_server" != "$ip" ]; } || \
 				   { [ -n "$(uci -q get shadowsocks-rust.sss${count})" ] && [ "$ss_rust_server" != "$ip" ]; } || \
-				   { [ -n "$(uci -q get openvpn.omr)" ] && [ -z "$(uci -q get openvpn.omr.remote | grep "$ip")" ]; }; then
+				   { _openvpn_marks_server && [ -n "$(uci -q get openvpn.omr)" ] && [ -z "$(uci -q get openvpn.omr.remote | grep "$ip")" ]; }; then
 					if _failback_hold "$state_key"; then
 						server_held=true
 						failback_held="1"
@@ -683,7 +691,7 @@ _check_backup() {
 				fi
 				if { [ -n "$(uci -q get shadowsocks-libev.sss${count})" ] && [ "$ss_libev_server" != "$ip" ]; } || \
 				   { [ -n "$(uci -q get shadowsocks-rust.sss${count})" ] && [ "$ss_rust_server" != "$ip" ]; } || \
-				   { [ -n "$(uci -q get openvpn.omr)" ] && [ -z "$(uci -q get openvpn.omr.remote | grep "$ip")" ]; }; then
+				   { _openvpn_marks_server && [ -n "$(uci -q get openvpn.omr)" ] && [ -z "$(uci -q get openvpn.omr.remote | grep "$ip")" ]; }; then
 					logger -t "OMR-Tracker-Server" "Use backup server $name ($ip)"
 					changes="1"
 					uci -q batch <<-EOF >/dev/null
