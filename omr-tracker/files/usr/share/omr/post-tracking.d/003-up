@@ -87,22 +87,6 @@ trap cleanup_003_up_lock EXIT INT TERM
 #fi
 
 
-# Get the current multipath status
-multipath_status="off"
-_omr_uci_get_var _globals_multipath network.globals.multipath
-if [ -e "/sys/class/net/$OMR_TRACKER_DEVICE" ] && [ "$_globals_multipath" = "enable" ]; then
-	case "$(multipath "$OMR_TRACKER_DEVICE")" in
-		*default*)      multipath_status="on"       ;;
-		*backup*)       multipath_status="backup"   ;;
-		*handover*)     multipath_status="handover" ;;
-	esac
-#	if [ "$(multipath -v $OMR_TRACKER_DEVICE)" = "NOK" ] && [ "$multipath_status" != "off" ]; then
-#		_log "Incorrect MPTCP endpoint configuration, fixing..."
-#		multipath off >/dev/null 2>&1
-#		multipath ${multipath_status} >/dev/null 2>&1
-#	fi
-fi
-
 default_gw=$(ip route get 1.1.1.1 2>/dev/null | awk '/via/ {print $3}')
 [ -z "$default_gw" ] && default_gw=$(ip route show default metric 0 | awk '/default/ {print $3}')
 # Only compared against the interface's IPv6 gateway below: skip the two
@@ -626,6 +610,7 @@ case "$_mptcp_enabled" in
 	*) _mptcp_enabled="" ;;
 esac
 if [ -n "$_mptcp_enabled" ]; then
+	_omr_uci_get_var _globals_multipath network.globals.multipath
 	_omr_uci_get_var _multipathvpn "openmptcprouter.$OMR_TRACKER_INTERFACE.multipathvpn"
 	_omr_uci_get_var _force_multipath network.globals.mptcp_force_multipath
 	_omr_uci_get_var _force_link "network.$OMR_TRACKER_INTERFACE.force_link"
@@ -635,6 +620,16 @@ if [ -n "$_mptcp_enabled" ]; then
 				_log "Status change, reload MPTCP config for $OMR_TRACKER_DEVICE"
 				/etc/init.d/mptcp reload "$OMR_TRACKER_DEVICE" >/dev/null 2>&1
 			fi
+		fi
+		# Get the current multipath status, after the reload above, which may have
+		# put the endpoint back: adding it again closed its new subflows
+		multipath_status="off"
+		if [ -e "/sys/class/net/$OMR_TRACKER_DEVICE" ]; then
+			case "$(multipath "$OMR_TRACKER_DEVICE")" in
+				*default*)      multipath_status="on"       ;;
+				*backup*)       multipath_status="backup"   ;;
+				*handover*)     multipath_status="handover" ;;
+			esac
 		fi
 		_omr_uci_get_var _local_ipv4 "openmptcprouter.$OMR_TRACKER_INTERFACE.local_ipv4"
 		_omr_uci_get_var _local_ipv6 "openmptcprouter.$OMR_TRACKER_INTERFACE.local_ipv6"
